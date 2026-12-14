@@ -74,15 +74,48 @@ Securities and Targets can be edited on their own pages.
 - **Provider-managed** (e.g. a direct-indexing account held as one security at $1/unit): traded like any other
   taxable position, but the superficial-loss checks are skipped for it – the provider's underlying trades are the
   real dispositions – and its book value needs regular updates from your statements (see above).
+- **Phasing out (gradual migration)** – Edit security → *Replace with*: move from one security to another in the
+  same asset class (e.g. a less tax-efficient ETF to a more efficient one). The phase-out is a **by-product of
+  rebalancing**, never a rush:
+  - the old security is **never bought** – new money in that class goes to the replacement;
+  - when the class has to be trimmed, the old one goes **first, unless** selling it would realise more capital gain
+    than selling something else – tax still comes first;
+  - it's **never sold just to switch**, in any account (no swap of the old for the replacement inside an account);
+  - **the one exception – loss switch:** when a non-registered holding of it is down at least the Settings threshold
+    (default **20%**) from its book value, the Rebalance page *offers* to switch it now – sell it, realising the loss,
+    and buy that account's replacement. Nothing happens until you accept, and the choice is kept while you execute
+    the plan. Only when *treat as identical* is unticked (otherwise the loss would be denied), never for a holding
+    bought in the last 30 days, one with no book value, or a provider-managed one;
+  - **Treat as identical for the superficial-loss rule** (default on): two funds tracking the same index may be
+    identical property, so a loss sale of one and a purchase of the other within 30 days are kept apart, and recent
+    trades of either count for both. Untick only if you're sure they aren't (check with a tax professional).
+  - **Replacement by account preferences (automatic):** choose *By account preferences* and each account gets the
+    security of the same asset class that your asset-location preferences favour there. Example: Canadian bonds, B
+    restricted to the RRSP and C prioritized for the non-registered account → A is replaced by B in the RRSP and by C
+    in the non-registered account. The pick per account: lowest priority level there (Restricted-to and P1 = best,
+    unlisted under Prioritized = last), then a security whose preference names that account over one with no
+    preference, then the one already held most there, then in the portfolio. The edit page shows what automatic
+    picks for each account. Or pick **one security** for every account instead.
+  - **Exceptions per account** (optional): a specific replacement, or *Keep* the old security, in chosen accounts;
+    they win over the default. An explicit replacement must be allowed in that account under its restrictions – if it
+    isn't, or automatic finds nothing allowed, that account is paused (you're warned on save and in the plan).
+  - Each plan says how much was moved and what's left, split registered/taxable. A migration pauses in an account
+    (with a note) if its replacement has no price or isn't allowed there. Deleting the default replacement ends the
+    phase-out wherever it applied; deleting an account's own replacement means that account keeps the old security.
+    Copying a portfolio's setup copies the default replacement only (the copy has its own accounts).
 
 ## Prices and exchange rates
 - **Price sheet:** a Google Sheet with tickers in column A (e.g. `TSE:XEC`, `NYSEARCA:ITOT`; the exchange prefix is
   ignored when matching) and `=GOOGLEFINANCE(A2,"price")` in column B. Put its ID in Settings. One sheet prices every
   portfolio of your login – list each ticker once. (Google Sheets replaced yfinance, which kept being rate-limited.)
+- **Names from the sheet (optional):** put `=IFERROR(GOOGLEFINANCE(A2,"name"),"")` in column C and each read fills
+  in the name of any security that doesn't have one (names you typed are never overwritten). A new ticker that's
+  already in the sheet gets its name pre-filled when you enter it. `"name"` isn't in Google's documented attribute
+  list, so treat it as best-effort: it works for listed stocks and ETFs, and may come back blank for others.
 - **Keeping the sheet in step:** the app only *reads* the sheet, so it can't add rows itself. After each read it
   remembers the sheet's tickers, and Dashboard, Holdings, Rebalance, Securities and Settings show a banner when an
   auto-priced security has no row (with a **Copy rows for the sheet** button – paste into the first empty cell of
-  column A; the exchange prefix is a guess, `TSE:` for CAD and none for USD) or when its row gives no price (usually
+  column A to fill columns A–C; the exchange prefix is a guess, `TSE:` for CAD and none for USD) or when its row gives no price (usually
   `#N/A` from a wrong prefix). Rows no security uses are listed on Settings.
 - **Freshness:** Dashboard, Holdings and Rebalance show when prices were last read, with an **Update prices** button.
   When they're older than the refresh interval (Settings, default 15 minutes; 0 = off) those pages update them in the
@@ -100,21 +133,32 @@ database adapter: `rebalancer.py`.
 
 It minimises, in order of weight:
 - Drift outside the balanced band (Settings) – drift inside the band is nearly free, so it doesn't chase exact targets
-- Capital gains realised in taxable accounts (from book value; losses aren't penalised)
+- Capital gains realised in taxable accounts (from book value; losses aren't penalised – see stage 3 below)
 - Number of trades (plus the per-trade cost from Settings)
-- Number of positions – discourages new positions and closes small scattered ones when cheap
+- Number of positions – discourages new positions and closes small scattered ones when cheap (by merging the same
+  security across accounts – a plan never sells one security and buys a different one of the same asset class in
+  the same account)
 - Buying in lower-priority accounts
 - Idle cash
+- A tiny tie-breaker toward selling a security that's being phased out (never enough to add a trade)
 
 Two stages: first the cheapest plan that brings every class inside its band (a portfolio already within its bands
 gets no trades). Then, if trades are needed anyway, the same number of trades with no extra realised gain is re-sized
-to land as close to target as possible – furthest-off classes first.
+to land as close to target as possible – furthest-off classes first. Finally (stage 3), with that plan's shape frozen
+– same number of trades, no more realised gain, every asset class ending in the same place – it re-picks *who* sells,
+preferring a non-registered holding at a loss over a registered one: a loss in an RRSP or TFSA has no tax value, a
+non-registered one offsets capital gains this year, the previous three, or later. This never adds trades, and a loss
+sale it picks is never paired with a buy of another security in the same asset class (the two could be identical
+property). Holdings with no book value, and provider-managed ones, never count as at a loss. The plan lists the loss
+sales and reminds you not to rebuy them – in any account, yours or your spouse's, DRIPs included – for 30 days.
 
 Always respected:
 - Each account funds its own buys; no account's cash goes negative; FX at the spot rate (you're told when an account
   needs to convert currency before buying)
 - Taxable sells: **Never / Ask / Allow** (Settings). *Ask* plans without them and, if something is still outside its
-  band, offers the alternative along with the gain it would realise
+  band, offers the alternative along with the gain it would realise. **Sell non-registered holdings at a loss
+  without asking** (Settings, on by default) lets *Never* and *Ask* still sell a taxable holding that's at a loss,
+  since that realises no gain
 - Superficial-loss rule: no loss sale and repurchase of the same security in one plan, no buy within 30 days of a
   recorded loss sale, no loss sale within 30 days of a recorded buy. Only trades executed in this app are known.
   Optionally also checked against a linked portfolio (Settings, default off)
@@ -183,6 +227,7 @@ Runs as a single Docker container with a SQLite database in `./data`.
          - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
          - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET}
          - DATABASE_URL=sqlite:////app/data/portfolio.db   # 4 slashes = absolute path
+         - ALLOW_NEW_DATABASE=${ALLOW_NEW_DATABASE:-}   # first install only, see README
        volumes:
          - ./data:/app/data
          - ./logs:/app/logs
@@ -196,7 +241,37 @@ Runs as a single Docker container with a SQLite database in `./data`.
    ```
    (The `docker-compose.yml` in the repo also mounts the source tree into the container – handy for development,
    not needed to run it.)
-4. `docker compose up -d --build`, sign in, then set your price sheet ID in **Settings** and open **Quick start**.
+4. **First start only:** `ALLOW_NEW_DATABASE=1 docker compose up -d --build` (or add `ALLOW_NEW_DATABASE=1` to `.env`
+   and remove it once the app is up). Sign in, then set your price sheet ID in **Settings** and open **Quick start**.
+
+**Missing-database check.** In production (`FLASK_ENV=production`) the app refuses to start if the database file
+doesn't exist, instead of quietly creating an empty one. That turns a mis-mounted data folder into an obvious error
+(container exits; the reason is in `docker logs portfolio_rebalancer` and `logs/error.log`) rather than a
+"Your account has been created" welcome on a blank database while your data sits elsewhere. `ALLOW_NEW_DATABASE=1`
+is only for creating the database on a new install – leave it set and the check is off. Development (no
+`FLASK_ENV=production`) and the tests are unaffected.
+
+### Running as a Portainer stack
+Portainer resolves relative paths (`./data`, `./logs`, `.`) against its own stack folder (e.g.
+`/data/compose/<id>/`), not your clone, so a stack pasted from the repo's `docker-compose.yml` starts on an empty
+data folder. In the stack:
+- Use **absolute host paths** for the volumes, e.g. `/mnt/docker-config/portfolio-rebalancer/data:/app/data` and
+  `…/logs:/app/logs`.
+- Drop the source mount (`.:/app`) – under Portainer it would mount the empty stack folder over the code – or make it
+  absolute too if you want live code from your clone.
+- Don't use `build: .` in the stack: Portainer builds from its own copy in the stack folder, which can be far older
+  than your clone, and the old code then fails against your migrated database (e.g. `no such column:
+  users.base_currency`). Build from the clone under a tag of its own – `docker build -t portfolio-rebalancer:local .`
+  – and use `image: portfolio-rebalancer:local` in the stack. To upgrade: `git pull`, rebuild that tag, redeploy.
+  (Not `portfolio-rebalancer-web`: that's the name compose gives its own build, so a stack named
+  `portfolio-rebalancer` would overwrite it.)
+- Set `SECRET_KEY`, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` under the stack's **Environment variables** (your
+  `.env` isn't read).
+
+To check where a running container keeps its data:
+```
+docker inspect portfolio_rebalancer --format '{{range .Mounts}}{{.Source}} -> {{.Destination}}{{"\n"}}{{end}}'
+```
 
 ## Upgrading
 What changed in each release: [CHANGELOG.md](CHANGELOG.md).
@@ -217,7 +292,8 @@ SECRET_KEY=dev GOOGLE_CLIENT_ID=… GOOGLE_CLIENT_SECRET=… python app.py      
 python -m pytest tests/ -q
 ```
 Layout: `app.py` (routes), `models.py`, `migrations.py`, `rebalancer.py` (database ↔ optimiser), `services/`
-(`optimizer.py`, `prices.py`, `fx.py`, `portfolio.py`, `entry.py` for data entry, `money.py` for amount formatting),
+(`optimizer.py`, `prices.py`, `fx.py`, `portfolio.py`, `entry.py` for data entry, `money.py` for amount formatting,
+`db_guard.py` for the missing-database check),
 `templates/`, `static/` (`app.css`, `app.js`), `tests/`.
 
 ## Dependencies

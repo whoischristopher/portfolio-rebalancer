@@ -22,15 +22,32 @@ What the optimiser minimises (every term is in "dollar-equivalent pain"):
   priority   × $ bought in a lower-priority account, per priority level
   idle_cash  × $ cash left undeployed
   turnover   × $ traded (prefers the smallest moves that achieve the same result)
+  migrate    × $ of a phased-out security sold (a tie-breaker: when something in its
+               asset class has to be sold anyway, sell the security being replaced)
+
+Stage 3 ("prefer losses"): with the plan's shape frozen – same number of trades, no
+more realised gain, every asset class ending where stage 2 put it – re-pick WHO sells
+so that taxable holdings at a loss are sold rather than registered ones (a loss in an
+RRSP/TFSA has no tax value; a taxable one offsets gains). It never adds trades.
 
 Hard constraints:
   * no account's cash goes negative (trades are funded inside the account)
   * cannot sell more than held; restricted securities only in allowed accounts
-  * taxable sells only when allowed (the "Ask" flow solves twice)
+  * taxable sells only when allowed (the "Ask" flow solves twice) – except, with
+    allow_loss_sells, a taxable holding at a loss (it realises no gain)
   * superficial-loss rule: a security sold at a loss in a taxable account
     cannot be bought in ANY account in the same plan; securities bought in
     the last 30 days cannot be sold at a loss in a taxable account; and
     securities sold at a loss in the last 30 days cannot be bought.
+    Securities sharing an sl_group (a phased-out security and its replacements,
+    when the user treats them as identical property) count as one security here.
+  * a security being phased out in an account (replaced_in[account] set) is never
+    bought there. A phase-out is a by-product of rebalancing: it's never sold just to
+    switch – except a loss switch the user accepted (Problem.loss_switch): a taxable
+    holding at a loss sold in full, the proceeds going to that account's replacement.
+  * no swaps inside an account: a plan never sells one security and buys a different
+    one of the same asset class in the same account (that's churn, not rebalancing –
+    e.g. closing a position to save the position cost). Accepted loss switches excepted.
 """
 from __future__ import annotations
 
@@ -72,6 +89,14 @@ class SecurityIn:
     currency: str
     sellable: bool = True             # False = illiquid (e.g. private fund, redemption takes months)
     managed: bool = False             # provider-managed (direct indexing): no superficial-loss rule
+    # Phase-out: account_id -> the security replacing this one in that account. In those
+    # accounts it's never bought and is sold first when that's no worse for tax.
+    replaced_in: dict = field(default_factory=dict)
+    sl_group: int | None = None       # superficial-loss identity (None = itself)
+
+    @property
+    def sl_key(self) -> int:
+        return self.sl_group if self.sl_group is not None else self.id
 
 
 @dataclass
@@ -93,6 +118,10 @@ class Weights:
     priority: float = 0.002
     idle_cash: float = 0.01
     turnover: float = 0.0005             # per $ traded – prefers small moves over big swaps
+    loss: float = 0.25                   # stage 3: value per $ of capital loss realised in a taxable
+                                         # account (≈ 50% inclusion × a high marginal rate)
+    migrate: float = 0.001               # per $ of a phased-out security sold – a tie-breaker only,
+                                         # far below a ticket or any tax, so it never adds trades
     # Stage 2 ("aim for target"): convex in-band cost per $, by quarter of the band.
     # Rising costs mean the furthest-from-target classes are fixed first.
     target_pull: tuple = (0.01, 0.02, 0.04, 0.08)
@@ -110,6 +139,11 @@ class Problem:
     threshold_pp: float = 0.5
     trade_cost: float = 0.0                   # base currency per trade
     allow_taxable_sells: bool = True
+    allow_loss_sells: bool = False            # taxable sells at a loss even when taxable sells aren't allowed
+    # Accepted loss switches: (account_id, security_id) of phased-out taxable holdings at a
+    # loss to sell in full now and replace (see loss_switch_candidates()).
+    loss_switch: set = field(default_factory=set)
+    prefer_loss_sales: bool = True            # stage 3: sell taxable losers rather than registered holdings
     recent_buys: set[int] = field(default_factory=set)        # sec ids bought ≤30d ago (any account)
     recent_loss_sells: set[int] = field(default_factory=set)  # sec ids sold at a loss ≤30d ago (taxable)
     fractional_final: bool = True
@@ -142,7 +176,8 @@ class Result:
     drift_before: dict[int, float]    # asset_class_id -> percentage points vs effective target
     drift_after: dict[int, float]
     out_of_band: list[int]            # asset classes still outside the band after trading
-    realized_gain: float
+    realized_gain: float                  # net (gains minus losses)
+    realized_loss: float                  # capital losses realised (positive $)
     taxable_sells: int
     cash_left: dict[int, float]
     notes: list[str]
@@ -244,8 +279,10 @@ def solve(p: Problem) -> Result:
 
     # Upper bound on what an account can buy: its cash plus what it may sell.
     capacity = {a.id: a.cash for a in p.accounts}
-    for (a_id, s_id), (q, _) in held.items():
-        if not acc[a_id].taxable or p.allow_taxable_sells:
+    for (a_id, s_id), (q, bv) in held.items():
+        at_loss = bv is not None and q * sec[s_id].price < bv and not sec[s_id].managed
+        if (not acc[a_id].taxable or p.allow_taxable_sells or (p.allow_loss_sells and at_loss)
+                or (a_id, s_id) in p.loss_switch):
             capacity[a_id] += q * sec[s_id].price
 
     # ---- decision variables per (account, security) pair --------------- #
@@ -257,6 +294,7 @@ def solve(p: Problem) -> Result:
     const_offset = 0.0
     keys = set(held) | _buy_candidates(p, acc, sec, held)
     missing_acb = set()
+    switched: set = set()                 # (account, security) loss switches applied
     for (a_id, s_id) in sorted(keys):
         a, s = acc[a_id], sec[s_id]
         if s.asset_class_id not in p.targets or s.price <= 0:
@@ -266,7 +304,9 @@ def solve(p: Problem) -> Result:
         # Superficial loss doesn't apply to a provider-managed sleeve as a whole: what's
         # actually disposed of is the provider's choice of underlying stocks.
         sl_applies = not s.managed
-        can_buy = level is not None and not (sl_applies and s_id in p.recent_loss_sells)
+        phasing_out = a_id in s.replaced_in
+        can_buy = (level is not None and not phasing_out
+                   and not (sl_applies and s_id in p.recent_loss_sells))
 
         # realised gain per share if sold (taxable accounts only)
         gain_ps = 0.0
@@ -277,15 +317,22 @@ def solve(p: Problem) -> Result:
             else:
                 gain_ps = s.price - bv / q_held
         is_loss = a.taxable and q_held > 0 and bv is not None and gain_ps < 0
-        can_sell = q_held > 0 and s.sellable and (not a.taxable or p.allow_taxable_sells)
+        # A provider-managed sleeve's book value goes stale (its tax-loss harvesting lowers it),
+        # so an apparent loss there may be a gain: it never counts as a loss sale.
+        loss_ps = -gain_ps if is_loss and not s.managed else 0.0
+        loss_switch = (a_id, s_id) in p.loss_switch and phasing_out and loss_ps > 0
+        can_sell = q_held > 0 and s.sellable and (not a.taxable or p.allow_taxable_sells
+                                                   or (p.allow_loss_sells and loss_ps > 0) or loss_switch)
         if is_loss and sl_applies and s_id in p.recent_buys:
             can_sell = False   # loss would be superficial
             notes.append(f"{s.ticker} in {a.name}: sale at a loss blocked – bought within the last 30 days.")
 
         max_buy = capacity[a_id] / s.price if can_buy else 0.0
         sell_cost = (W.idle_cash + W.turnover) * s.price + (W.gain * max(gain_ps, 0.0) if a.taxable else 0.0)
+        if phasing_out:
+            sell_cost -= W.migrate * s.price
 
-        i = dict(acct=a, sec=s, held=q_held, gain_ps=gain_ps,
+        i = dict(acct=a, sec=s, held=q_held, gain_ps=gain_ps, loss_ps=loss_ps,
                  is_loss=is_loss, level=level or 0)
         i["b"] = V.add(0, max_buy, cost=s.price * (W.priority * (level or 0) - W.idle_cash + W.turnover))
         i["s"] = V.add(0, q_held if can_sell else 0, cost=sell_cost)
@@ -297,6 +344,12 @@ def solve(p: Problem) -> Result:
         i["z"] = V.add(0, 1, cost=W.position, integer=True)
         if q_held > 0:
             const_offset += W.position
+        if loss_switch and can_sell:
+            # Accepted loss switch: sell the whole position now (realises the loss).
+            V.lb[i["s"]] = q_held
+            V.lb[i["ys"]] = 1
+            V.ub[i["z"]] = 0
+            switched.add((a_id, s_id))
         pairs.append(i)
 
     if missing_acb and p.allow_taxable_sells:
@@ -353,12 +406,26 @@ def solve(p: Problem) -> Result:
         row(coefs, rhs, rhs)
 
     # superficial loss inside this plan: a loss sale of X forbids buying X anywhere
+    # (X = the security, or its sl_group – e.g. a phased-out ETF and its replacement)
     for i in pairs:
         if not i["is_loss"] or i["sec"].managed:
             continue
         for j in pairs:
-            if j["sec"].id == i["sec"].id and j is not i:
+            if j["sec"].sl_key == i["sec"].sl_key and j is not i and V.ub[j["yb"]] > 0:
                 row({i["ys"]: 1, j["yb"]: 1}, -np.inf, 1)
+
+    # no swaps inside an account (sell X, buy a different Y of the same asset class)
+    by_slot: dict[tuple[int, int], list] = {}
+    for i in pairs:
+        by_slot.setdefault((i["acct"].id, i["sec"].asset_class_id), []).append(i)
+    for (a_id, _), group in by_slot.items():
+        for i in group:
+            if V.ub[i["ys"]] <= 0:
+                continue
+            allowed = i["sec"].replaced_in.get(a_id) if (a_id, i["sec"].id) in switched else None
+            for j in group:
+                if j is not i and j["sec"].id != allowed and V.ub[j["yb"]] > 0:
+                    row({i["ys"]: 1, j["yb"]: 1}, -np.inf, 1)
 
     # ---- solve ---------------------------------------------------------- #
     # scipy's HiGHS wrapper only exposes a RELATIVE gap.  Pin the objective's scale
@@ -388,6 +455,7 @@ def solve(p: Problem) -> Result:
     # that need no trades are left alone.
     tickets = [v for i in pairs for v in (i["yb"], i["ys"])]
     n_trades = int(round(sum(res.x[v] for v in tickets)))
+    costs_used = V.c
     if p.aim_for_target and n_trades > 0:
         gain_coef = {i["s"]: W.gain * max(i["gain_ps"], 0.0) for i in pairs
                      if i["acct"].taxable and i["gain_ps"] > 0}
@@ -403,9 +471,17 @@ def solve(p: Problem) -> Result:
             rows2.append(gain_coef); lo2.append(-np.inf); hi2.append(stage1_gain + 1.0)
         res2 = run(costs2, rows2, lo2, hi2)
         if res2.x is not None:
-            res = res2
+            res, costs_used = res2, costs2
         else:
             log.warning("Stage-2 (aim for target) solve failed: %s – keeping stage-1 plan", res2.message)
+
+    # Stage 3: same plan shape, but sell taxable losers where that's possible.
+    loss_pairs = [i for i in pairs if i["loss_ps"] > 0 and V.ub[i["s"]] > 0]
+    if p.prefer_loss_sales and loss_pairs and n_trades > 0:
+        res3 = _prefer_losses(p, W, V, pairs, cls_vars, loss_pairs, tickets, rows, lo, hi, costs_used,
+                              res.x, total, run)
+        if res3 is not None:
+            res = res3
     if res.status != 0:
         notes.append("Optimiser hit its time limit – plan is good but may not be optimal.")
     x = res.x
@@ -468,6 +544,20 @@ def solve(p: Problem) -> Result:
                 notes.append(f"{a.name}: convert about {fmt_money(amt, ccy, p.base_currency)} from {a.currency} before buying "
                              "(planned at spot rate).")
 
+    notes += _migration_notes(p, acc, sec, held, trades, switched)
+    loss_sells = [t for t in trades if t.action == "SELL" and (t.realized_gain or 0) < -0.5]
+    if loss_sells:
+        what = ", ".join(sorted({f"{sec[t.security_id].ticker} in {acc[t.account_id].name}" for t in loss_sells}))
+        lost = -sum(t.realized_gain for t in loss_sells)
+        bought = {sec[t.security_id].sl_key for t in trades if t.action == "BUY"}
+        notes.append(f"Sells at a loss in a taxable account ({what}): about "
+                     f"{fmt_money(lost, None, p.base_currency, 0)} of capital losses to offset gains this year, the "
+                     "previous three, or later. Don't buy these – or a fund on the same index – in any account, "
+                     "yours or your spouse's, for 30 days, including through dividend reinvestment (DRIP); "
+                     "a buy in an RRSP or TFSA loses the deduction for good.")
+        if any(sec[t.security_id].sl_key in bought for t in loss_sells):   # pragma: no cover – blocked above
+            notes.append("Warning: this plan also buys a security sold at a loss – check the superficial-loss rule.")
+
     drift_after = {k: (after[k] - target_val[k]) / total * 100 for k in p.targets}
     out = [k for k, d in drift_after.items() if abs(d) > p.threshold_pp + 1e-6]
     sells_tax = [t for t in trades if t.action == "SELL" and acc[t.account_id].taxable]
@@ -477,9 +567,53 @@ def solve(p: Problem) -> Result:
         trades=trades, total_value=total,
         effective_targets=eff, redemptions=redemptions, drift_before=drift_before, drift_after=drift_after, out_of_band=out,
         realized_gain=sum(t.realized_gain or 0 for t in sells_tax),
+        realized_loss=-sum(min(t.realized_gain or 0, 0) for t in sells_tax),
         taxable_sells=len(sells_tax), cash_left=cash_left, notes=_dedupe(notes),
         objective=float(res.fun) - _GAP_ANCHOR,
     )
+
+
+def _prefer_losses(p, W, V, pairs, cls_vars, loss_pairs, tickets, rows, lo, hi, costs, x, total, run):
+    """Stage 3. Freeze the plan's shape – no more trades, no more realised gain, each asset
+    class ending within a few dollars of where *x* put it – and reward capital losses
+    realised in taxable accounts, so the plan sells a taxable loser instead of a registered
+    holding when either would do. Returns the new result, or None to keep *x*.
+
+    A loss sale the earlier stages didn't choose is never paired with a buy of another
+    security in the same asset class: the two could be identical property (two funds on
+    the same index), which would make the loss superficial."""
+    rows3, lo3, hi3 = list(rows), list(lo), list(hi)
+    n = int(round(sum(x[v] for v in tickets)))
+    rows3.append({v: 1 for v in tickets}); lo3.append(-np.inf); hi3.append(n)
+    gain_coef = {i["s"]: max(i["gain_ps"], 0.0) for i in pairs if i["acct"].taxable and i["gain_ps"] > 0}
+    if gain_coef:
+        rows3.append(gain_coef); lo3.append(-np.inf); hi3.append(sum(x[v] * c for v, c in gain_coef.items()) + 1.0)
+    tol = max(5.0, total * 1e-5)
+    for k in cls_vars:
+        coefs = {}
+        for i in pairs:
+            if i["sec"].asset_class_id == k:
+                coefs[i["b"]] = i["sec"].price
+                coefs[i["s"]] = -i["sec"].price
+        if coefs:
+            net = sum(x[v] * c for v, c in coefs.items())
+            rows3.append(coefs); lo3.append(net - tol); hi3.append(net + tol)
+    for i in loss_pairs:
+        if x[i["s"]] > 1e-6:
+            continue
+        for j in pairs:
+            if (j["sec"].asset_class_id == i["sec"].asset_class_id and j["sec"].sl_key != i["sec"].sl_key
+                    and V.ub[j["yb"]] > 0):
+                rows3.append({i["ys"]: 1, j["yb"]: 1}); lo3.append(-np.inf); hi3.append(1)
+    costs3 = list(costs)
+    for i in loss_pairs:
+        costs3[i["s"]] -= W.loss * i["loss_ps"]
+    res3 = run(costs3, rows3, lo3, hi3)
+    if res3.x is None:
+        log.warning("Stage-3 (prefer losses) solve failed: %s – keeping the earlier plan", res3.message)
+        return None
+    realised = lambda sol: sum(sol[i["s"]] * i["loss_ps"] for i in loss_pairs)
+    return res3 if realised(res3.x) > realised(x) + 1.0 else None
 
 
 def _buy_candidates(p: Problem, acc, sec, held) -> set:
@@ -490,10 +624,14 @@ def _buy_candidates(p: Problem, acc, sec, held) -> set:
     held_elsewhere: dict[int, float] = {}
     for (a_id, s_id), (q, _) in held.items():
         held_elsewhere[s_id] = held_elsewhere.get(s_id, 0.0) + q * sec[s_id].price
+    # (account, security) pairs where that security replaces something in that account
+    replacing = {(a_id, r) for s in sec.values() for a_id, r in s.replaced_in.items()}
     best: dict[tuple[int, int], tuple] = {}
     out = set()
     for (a_id, s_id), lvl in p.buy_levels.items():
         if a_id not in acc or s_id not in sec or sec[s_id].price <= 0:
+            continue
+        if a_id in sec[s_id].replaced_in:          # phased out here: never a buy candidate
             continue
         if s_id in p.recent_loss_sells and not sec[s_id].managed and (a_id, s_id) not in held:
             continue
@@ -501,11 +639,118 @@ def _buy_candidates(p: Problem, acc, sec, held) -> set:
             out.add((a_id, s_id))
             continue
         key = (a_id, sec[s_id].asset_class_id)
-        rank = (lvl, -held_elsewhere.get(s_id, 0.0), sec[s_id].price, s_id)
+        if any(sec[o].replaced_in.get(a_id) == s_id for (oa, o) in held if oa == a_id):
+            # The phased-out security is held here: its replacement for this account is THE
+            # new candidate of the class, whatever its priority level.
+            rank = (-1, 0, 0.0, 0.0, s_id)
+        else:
+            # This account's replacement beats other new candidates of its class at the same level.
+            rank = (lvl, 0 if (a_id, s_id) in replacing else 1, -held_elsewhere.get(s_id, 0.0), sec[s_id].price, s_id)
         if key not in best or rank < best[key]:
             best[key] = rank
-    out |= {(a_id, rank[3]) for (a_id, _), rank in best.items()}
+    out |= {(a_id, rank[-1]) for (a_id, _), rank in best.items()}
     return out
+
+
+def loss_switch_candidates(p: Problem, min_loss_pct: float) -> list[dict]:
+    """Phased-out holdings in taxable accounts worth switching now because selling them
+    realises a loss of at least *min_loss_pct* % of their book value. Only where the
+    replacement isn't treated as identical property (else the loss would be denied), the
+    old security wasn't bought in the last 30 days, its book value is known and it isn't
+    a provider-managed sleeve, and the replacement can be bought in that account."""
+    acc = {a.id: a for a in p.accounts}
+    sec = {s.id: s for s in p.securities}
+    held: dict[tuple[int, int], list] = {}
+    for pos in p.positions:
+        if pos.account_id in acc and pos.security_id in sec and pos.quantity > 0:
+            q, bv = held.get((pos.account_id, pos.security_id), [0.0, 0.0])
+            bv = None if (bv is None or pos.book_value is None) else bv + pos.book_value
+            held[(pos.account_id, pos.security_id)] = [q + pos.quantity, bv]
+    out = []
+    for (a_id, s_id), (q, bv) in sorted(held.items()):
+        s, a = sec[s_id], acc[a_id]
+        new_id = s.replaced_in.get(a_id)
+        if (new_id is None or new_id not in sec or not a.taxable or bv is None or bv <= 0 or s.managed
+                or not s.sellable or s.price <= 0):
+            continue
+        value = q * s.price
+        loss = bv - value
+        if loss <= 0 or loss / bv * 100 < min_loss_pct - 1e-9:
+            continue
+        if sec[new_id].sl_key == s.sl_key or s_id in p.recent_buys or (a_id, new_id) not in p.buy_levels:
+            continue
+        out.append(dict(account_id=a_id, account=a.name, security_id=s_id, ticker=s.ticker,
+                        replacement_id=new_id, replacement=sec[new_id].ticker,
+                        value=value, loss=loss, loss_pct=loss / bv * 100))
+    return out
+
+
+def _migration_notes(p: Problem, acc, sec, held, trades, switched) -> list[str]:
+    """One line per phased-out security: what this plan moves and what's left, and where."""
+    notes = []
+    sold: dict[tuple[int, int], float] = {}
+    for t in trades:
+        if t.action == "SELL":
+            sold[(t.account_id, t.security_id)] = sold.get((t.account_id, t.security_id), 0.0) + t.quantity
+    for s in sorted(sec.values(), key=lambda s: s.ticker):
+        if not s.replaced_in:
+            continue
+        new_t = _replacement_label(s, sec, acc, held)
+        moved = sum(q for (a_id, s_id), q in sold.items() if s_id == s.id and a_id in s.replaced_in) * s.price
+        left_tax = left_reg = 0.0
+        for (a_id, s_id), (q, _) in held.items():
+            if s_id != s.id or a_id not in s.replaced_in:
+                continue
+            v = max(q - sold.get((a_id, s_id), 0.0), 0.0) * s.price
+            if acc[a_id].taxable:
+                left_tax += v
+            else:
+                left_reg += v
+        if not (moved or left_tax or left_reg):
+            continue
+        m = lambda v: fmt_money(v, None, p.base_currency, 0)
+        line = f"Phasing out {s.ticker} → {new_t}: "
+        line += f"this plan sells {m(moved)}; " if moved > 0.5 else "nothing sold this time; "
+        left = left_tax + left_reg
+        if left < 0.5:
+            line += "fully switched."
+        else:
+            parts = []
+            if left_reg >= 0.5:
+                parts.append(f"{m(left_reg)} in registered accounts")
+            if left_tax >= 0.5:
+                parts.append(f"{m(left_tax)} in taxable accounts")
+            line += f"{m(left)} left ({' and '.join(parts)})."
+            line += (" It's sold only when its asset class needs trimming"
+                     + (", and in taxable accounts only when that's no worse for tax" if left_tax >= 0.5 else "")
+                     + ".")
+        done = sorted(acc[a_id].name for (a_id, s_id) in switched if s_id == s.id)
+        if done:
+            line += (f" Switched now at a loss in {', '.join(done)} – the replacement is marked as not identical "
+                     f"property, so buying it right away keeps the loss; just don't buy {s.ticker} back for 30 days.")
+        if not s.sellable:
+            line += f" {s.ticker} can't be sold on demand, so it only shrinks as you redeem it."
+        notes.append(line)
+    return notes
+
+
+def _replacement_label(s, sec, acc, held) -> str:
+    """'NEW', or with different replacements per account 'XEF (VXUS in RRSP)' – the one
+    used in most accounts first, the others with the accounts holding s that use them."""
+    by_new: dict[int, list[int]] = {}
+    for a_id, r in s.replaced_in.items():
+        by_new.setdefault(r, []).append(a_id)
+    tick = lambda r: sec[r].ticker if r in sec else "its replacement"
+    if len(by_new) == 1:
+        return tick(next(iter(by_new)))
+    main = max(by_new, key=lambda r: (len(by_new[r]), -r))
+    others = []
+    for r, accts in sorted(by_new.items(), key=lambda kv: tick(kv[0])):
+        if r == main:
+            continue
+        names = [acc[a].name for a in accts if (a, s.id) in held] or [acc[a].name for a in accts]
+        others.append(f"{tick(r)} in {', '.join(sorted(names))}")
+    return f"{tick(main)} ({'; '.join(others)})"
 
 
 def _dedupe(seq):

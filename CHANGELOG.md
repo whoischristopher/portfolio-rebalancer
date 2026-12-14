@@ -6,6 +6,73 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+> **Upgrading:** nothing to do for an existing install. A **new** install must start once with
+> `ALLOW_NEW_DATABASE=1` (see README, Installation).
+
+### Added
+- **Production refuses to start without its database file.** With `FLASK_ENV=production`, a missing
+  `portfolio.db` now stops the app with a message naming the path, what's in the data folder and how to check the
+  container's mounts – instead of creating an empty database, which made a mis-mounted data volume (e.g. a Portainer
+  stack resolving `./data` against its own folder) look like a new account with all data gone.
+  `ALLOW_NEW_DATABASE=1` creates the database on a first install. Development and tests are unaffected.
+
+### Documentation
+- README: first-start step with `ALLOW_NEW_DATABASE`, the missing-database check, and **Running as a Portainer stack**
+  (absolute volume paths, no source mount, an image built from the clone under its own tag rather than `build:` –
+  which builds Portainer's possibly stale copy – and environment variables in the stack).
+
+### Changed
+- **Phase-outs happen only as a by-product of rebalancing.** *Switch registered accounts now* is removed (its column
+  is dropped on startup): the old security is never bought and is sold first when its class needs trimming, but never
+  sold just to switch.
+- **No swaps inside an account.** A plan no longer sells one security and buys a different one of the same asset
+  class in the same account – previously the position-count saving could close e.g. XLB in a TFSA and buy ZAG with
+  nothing to rebalance. Merging the same security across accounts still happens.
+
+### Added
+- **Loss switch for phase-outs (opt-in).** When a non-registered holding of a phased-out security is down at least
+  the threshold (Settings, *Phase-out: offer a loss switch from*, default 20% of book value), the Rebalance page
+  offers to sell it now – realising the loss – and buy that account's replacement, with the loss and the extra
+  trades. Accepting re-plans with the switch and keeps it through trade execution; *Plan without it* drops it. Only
+  offered when the pair isn't treated as identical property, and never for holdings bought in the last 30 days,
+  without a book value, or provider-managed. New column added on startup.
+
+### Added
+- **Prefer selling at a loss in non-registered accounts.** When something has to be sold, the plan now prefers a
+  non-registered holding at a loss over a registered one (a loss in an RRSP/TFSA has no tax value). A third optimiser
+  pass keeps the plan's shape – same number of trades, no more realised gain, each asset class ending in the same
+  place – and only changes who sells, so it never adds trades. Loss sales are listed in the plan notes with a 30-day
+  superficial-loss reminder (any account, spouse's included, DRIPs included); the summary shows losses netted
+  against gains. Holdings without a book value and provider-managed ones never count as at a loss.
+- **Setting: "Sell non-registered holdings at a loss without asking"** (on by default) lets *Never* and *Ask* modes
+  sell a taxable holding that's at a loss, since it realises no gain. Turn it off to keep those modes out of
+  non-registered accounts entirely. New column added on startup.
+
+### Added
+- **Phase-out by account preferences.** On Edit security, *Replace with → By account preferences (automatic)*
+  replaces the old security, in each account, with the security of its asset class that the account preferences
+  favour there (e.g. Canadian bonds: B restricted to the RRSP, C prioritized for the non-registered account → B in
+  the RRSP, C in the non-registered account). The page previews the pick per account; the Securities badge lists
+  them. *Exceptions for some accounts* can still set a specific replacement or *Keep* the old security in an account.
+  The plan uses each account's replacement for new money and for *switch registered accounts now*, and pauses an
+  account – with a note, and a warning when saving – when its replacement has no price or is restricted there, or
+  automatic finds nothing allowed. The superficial-loss link covers the old security and every replacement in use.
+  Existing phase-outs carry on unchanged; a `security_replacements` table and a column are added on startup.
+- **Quick start, step 2: "Securities to buy".** Add a security you don't hold yet – e.g. the fund for a new asset
+  class – without creating a holding, so the rebalancer has something to buy. Lists the portfolio's unheld
+  securities. Blank fields are copied from the same ticker in your other portfolios, then from the price sheet.
+- **Step 3 flags targets with nothing to buy:** an asset class with no securities is marked, with a link back.
+- **Security names from the price sheet.** An optional column C (`=IFERROR(GOOGLEFINANCE(A2,"name"),"")`) fills in
+  names that are blank on each price read and pre-fills the name of a new ticker already in the sheet. Typed names are
+  never overwritten. The sheet is still read-only; **Copy rows for the sheet** now includes the column C formula.
+- **Phase out a security (gradual migration).** On Edit security, pick a replacement in the same asset class. The
+  old security is never bought; when something in its class has to be sold it goes first, unless selling it would
+  realise more gain than the alternative (tax stays the priority, so taxable holdings aren't sold just to switch).
+  Options: **switch registered accounts now** (sell it outright where there's no tax) and **treat as identical for
+  the superficial-loss rule** (on by default – recent trades of either count for both, and a loss sale of one is never
+  paired with a purchase of the other). Plans note what was moved and what's left; the Securities page shows a
+  "phasing out → X" badge. New columns are added on startup.
+
 ## [1.1.0] - 2026-11-02
 
 > **Upgrading:** back up `data/portfolio.db`, then `git pull && docker compose up -d --build`. The image moves to

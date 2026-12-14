@@ -60,6 +60,13 @@ class Portfolio(db.Model):
     precision_rebalancing = db.Column(db.Boolean, default=True)   # = fractional final buy per account
     trade_cost = db.Column(db.Float, default=0.0)                 # per trade, in base currency
     taxable_sell_mode = db.Column(db.String(10), default='ask')   # 'never' | 'ask' | 'allow'
+    # In Never/Ask mode, still allow selling a taxable holding that's at a loss (it realises
+    # no gain) – and when something has to be sold, prefer it over a registered holding.
+    allow_loss_sells = db.Column(db.Boolean, default=True)
+    # Phase-outs: offer to switch a taxable holding of a phased-out security now when that
+    # realises a loss of at least this % of its book value (the replacement must not be
+    # treated as identical property). Shown as an opt-in offer on the Rebalance page.
+    loss_switch_min_pct = db.Column(db.Float, default=20.0)
     last_plan_summary = db.Column(db.Text)                        # JSON from rebalancer.generate_plan
     # Optional: also respect the superficial-loss rule against trades recorded in this
     # other portfolio (e.g. your spouse's – an affiliated person). NULL = off (default).
@@ -319,14 +326,73 @@ class Security(db.Model):
     # underlying stock trades are the real dispositions.
     is_managed = db.Column(db.Boolean, default=False)
     last_price = db.Column(db.Float, nullable=True)   # THE price (security currency); holdings mirror it
+    # Gradual migration: this security is being phased out in favour of replaced_by (same
+    # portfolio and asset class) – the DEFAULT replacement; account_replacements override
+    # it per account (a different security, or "keep it here"). Where it's being replaced
+    # it's never bought, and is the first thing sold in its class when that's no worse for
+    # tax – a by-product of rebalancing, never a sale just to switch (except an accepted
+    # loss switch in a taxable account, see Portfolio.loss_switch_min_pct).
+    # migration_sl_link: treat it and its replacements as identical property for the
+    # superficial-loss rule (the conservative default).
+    replaced_by_id = db.Column(db.Integer, db.ForeignKey('securities.id'), nullable=True)
+    # Automatic default: in each account, the replacement is the security of the same asset
+    # class that the account preferences (Restricted / Prioritized) favour there – see
+    # rebalancer.replacement_map(). Per-account overrides still win.
+    phase_out_auto = db.Column(db.Boolean, default=False)
+    migration_sl_link = db.Column(db.Boolean, default=True)
 
     # Relationship links
+    replaced_by = db.relationship('Security', remote_side=[id], foreign_keys=[replaced_by_id],
+                                  backref=db.backref('replacing', lazy=True))
     portfolio = db.relationship('Portfolio', back_populates='securities')
     asset_class = db.relationship('AssetClass', back_populates='securities')
     preferences = db.relationship('SecurityPreference', back_populates='security', cascade='all, delete-orphan')
 
     # Optional if you want holdings to reference this security directly
     holdings = db.relationship('Holding', back_populates='security', cascade='all, delete-orphan')
+    account_replacements = db.relationship('SecurityReplacement', foreign_keys='SecurityReplacement.security_id',
+                                           back_populates='security', cascade='all, delete-orphan')
+
+    def override_for(self, account_id):
+        """This account's own choice: a SecurityReplacement row (replacement None = keep), or None."""
+        return next((r for r in self.account_replacements if r.account_id == account_id), None)
+
+    def replacement_for(self, account_id):
+        """The explicitly chosen replacement in that account (override, else the fixed default),
+        or None. With phase_out_auto the default comes from the account preferences instead –
+        use rebalancer.replacement_map() for the full picture."""
+        r = self.override_for(account_id)
+        return r.replacement if r else self.replaced_by
+
+    @property
+    def is_phasing_out(self):
+        return (bool(self.replaced_by_id) or bool(self.phase_out_auto)
+                or any(r.replacement_id for r in self.account_replacements))
+
+    @property
+    def replacement_securities(self):
+        """Every security this one is being replaced by, default first."""
+        out = [self.replaced_by] if self.replaced_by else []
+        for r in sorted(self.account_replacements, key=lambda r: r.account_id):
+            if r.replacement and r.replacement not in out:
+                out.append(r.replacement)
+        return out
+
+
+class SecurityReplacement(db.Model):
+    """Per-account override of a phase-out: in this account, security is replaced by
+    replacement – or, with replacement_id NULL, kept (not phased out there)."""
+    __tablename__ = 'security_replacements'
+    __table_args__ = (db.UniqueConstraint('security_id', 'account_id', name='uq_security_replacement_account'),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    security_id = db.Column(db.Integer, db.ForeignKey('securities.id'), nullable=False, index=True)
+    account_id = db.Column(db.Integer, db.ForeignKey('accounts.id'), nullable=False, index=True)
+    replacement_id = db.Column(db.Integer, db.ForeignKey('securities.id'), nullable=True)
+
+    security = db.relationship('Security', foreign_keys=[security_id], back_populates='account_replacements')
+    replacement = db.relationship('Security', foreign_keys=[replacement_id])
+    account = db.relationship('Account')
 
 
 class SecurityPreference(db.Model):

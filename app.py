@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import logging
 from urllib.parse import urlparse
@@ -37,14 +38,16 @@ from services.fx import get_exchange_rates
 from services.portfolio import calculate_portfolio_allocation
 from services.prices import (
     PriceSheetError, fetch_prices_from_user_sheet, match_prices_across_portfolios, set_security_price,
-    sheet_coverage, sheet_rows_for,
+    sheet_coverage, sheet_name_for, sheet_rows_for,
     same_security_elsewhere,
 )
 from rebalancer import generate_plan
+from services.db_guard import check_database_present
 from services.money import fmt_money
 from services.entry import (
     ACCOUNT_TYPES, CURRENCIES, NON_REGISTERED_ACCOUNT_TYPES, REGISTERED_ACCOUNT_TYPES, EntryError, lookup_elsewhere, parse_amount,
-    parse_holding_rows, registered_flag, save_holding_rows, find_security, suggest_currency, upsert_holding,
+    parse_holding_rows, registered_flag, resolve_security, save_holding_rows, find_security, suggest_currency,
+    upsert_holding,
 )
 from services.fx import BocRateError, boc_rate, convert_to_base
 
@@ -304,6 +307,8 @@ def delete_account(account_id):
     # No FK cascade from transactions to accounts – remove them explicitly.
     RebalanceTransaction.query.filter_by(account_id=account.id).delete()
     PendingRedemption.query.filter_by(account_id=account.id).delete()
+    from models import SecurityReplacement
+    SecurityReplacement.query.filter_by(account_id=account.id).delete()
     db.session.delete(account)
     db.session.commit()
     flash(f'Account "{account.name}" deleted successfully', 'success')
@@ -468,10 +473,20 @@ def refresh_prices(user):
     by_id = {s.id: s for s in candidates}
     for sec_id, price in matched.items():
         set_security_price(by_id[sec_id], price, propagate=False)
+    # Names from the sheet's optional column C fill in only names nobody has typed.
+    names = getattr(prices, 'names', None) or {}
+    named = set()
+    if names:
+        name_matches, _ = match_prices_across_portfolios(names, candidates)
+        for sec_id, name in name_matches.items():
+            if not (by_id[sec_id].name or '').strip():
+                by_id[sec_id].name = name
+                named.add(by_id[sec_id].ticker)
     user.prices_updated_at = datetime.utcnow()
-    user.price_sheet_snapshot = json.dumps({'tickers': tickers, 'priced': list(prices)})
+    user.price_sheet_snapshot = json.dumps({'tickers': tickers, 'priced': list(prices), 'names': names})
     db.session.commit()
     return {'updated': len({by_id[i].ticker for i in matched}),
+            'named': sorted(named),
             'portfolios': len({s.portfolio_id for s in candidates}),
             'missing': sorted({s.ticker for s in candidates if s.id not in matched}),
             'unmatched': sorted(unmatched)}
@@ -502,7 +517,8 @@ def update_prices():
         flash(f'Price update failed: {exc}', 'error')
         return redirect(_back())
     flash(f"Updated prices for {r['updated']} securities"
-          + (f" across {r['portfolios']} portfolios." if r['portfolios'] > 1 else '.'), 'success')
+          + (f" across {r['portfolios']} portfolios." if r['portfolios'] > 1 else '.')
+          + (f" Filled in the name of {', '.join(r['named'])} from the sheet." if r.get('named') else ''), 'success')
     # Anything the sheet is missing is shown by _sheet_gaps.html on the page we return to.
     return redirect(_back())
 
@@ -618,7 +634,7 @@ def setup_holdings(account_id=None):
             flash(str(exc), 'error')
             return render_template('setup_holdings.html', step='holdings', account=account, accounts=accounts,
                                    next_account=nxt, status=setup_status(P), posted=request.form,
-                                   **_entry_context())
+                                   unheld=_unheld_securities(), **_entry_context())
         if summary:
             _flash_holding_summary(account, summary)
         if request.form.get('next') == 'stay':
@@ -627,7 +643,49 @@ def setup_holdings(account_id=None):
             return redirect(url_for('setup_holdings', account_id=nxt.id))
         return redirect(url_for('setup_targets'))
     return render_template('setup_holdings.html', step='holdings', account=account, accounts=accounts,
-                           next_account=nxt, status=setup_status(P), posted=None, **_entry_context())
+                           next_account=nxt, status=setup_status(P), posted=None, unheld=_unheld_securities(),
+                           **_entry_context())
+
+
+def _unheld_securities():
+    """Securities in this portfolio that no account holds yet – things to buy."""
+    return [s for s in _p_securities() if not s.holdings]
+
+
+@app.route('/setup/holdings/<int:account_id>/security', methods=['POST'])
+@login_required
+def setup_add_security(account_id):
+    """Quick start, step 2: add a security you don't hold yet (e.g. the fund for a new
+    asset class), so the rebalancer has something to buy. No holding is created."""
+    P = current_portfolio()
+    account = _get(Account, account_id)
+    back = redirect(url_for('setup_holdings', account_id=account.id) + '#to-buy')
+    ticker = (request.form.get('ticker') or '').strip()
+    existing = find_security(P, ticker) if ticker else None
+    if existing:
+        flash(f'{existing.ticker} is already one of your securities.', 'info')
+        return back
+    # Blank fields fall back to the same ticker in another of your portfolios, then the sheet.
+    other = lookup_elsewhere(current_user.id, ticker) if ticker else None
+    name = ((request.form.get('name') or '').strip() or (other.name if other else None)
+            or _sheet_name(current_user, ticker))
+    ac_name = ((request.form.get('asset_class_name') or '').strip()
+               or (other.asset_class.name if other and other.asset_class else ''))
+    try:
+        price = parse_amount(request.form.get('price'), 'Price', minimum=0)
+        sec, _ = resolve_security(P, ticker, name=name, asset_class_name=ac_name,
+                                  currency=request.form.get('currency'), price=price,
+                                  default_currency=account.currency or P.base_currency or 'CAD')
+        db.session.commit()
+    except EntryError as exc:
+        db.session.rollback()
+        flash(str(exc), 'error')
+        return back
+    ac = sec.asset_class.name if sec.asset_class else ''
+    flash(f'Added {sec.ticker} ({ac}). It has no holdings yet; the rebalancer can buy it.', 'success')
+    if not sec.last_price:
+        flash(f'No price yet for {sec.ticker} – add it to your price sheet or type a price.', 'warning')
+    return back
 
 
 @app.route('/setup/targets', methods=['GET', 'POST'])
@@ -678,7 +736,8 @@ def setup_targets():
     fx = get_exchange_rates(P)
     _, alloc_pct, total_value = calculate_portfolio_allocation(P, fx)
     targets = {t.asset_class_id: t.target_percentage for t in Target.query.filter_by(portfolio_id=P.id).all()}
-    rows = [{'ac': ac, 'current': alloc_pct.get(ac.id, 0.0), 'target': targets.get(ac.id)}
+    rows = [{'ac': ac, 'current': alloc_pct.get(ac.id, 0.0), 'target': targets.get(ac.id),
+             'n_securities': len(ac.securities)}
             for ac in _p_asset_classes()]
     rows.sort(key=lambda r: -r['current'])
     return render_template('setup_targets.html', step='targets', rows=rows, total_value=total_value,
@@ -707,10 +766,23 @@ def api_security_lookup():
         sec = lookup_elsewhere(current_user.id, ticker)
         where = 'elsewhere'
     if sec is None:
-        return jsonify({'found': None, 'currency': suggest_currency(ticker, request.args.get('currency') or
-                                                                   P.base_currency or 'CAD')})
+        out = {'found': None, 'currency': suggest_currency(ticker, request.args.get('currency') or
+                                                           P.base_currency or 'CAD')}
+        name = _sheet_name(current_user, ticker)     # already in the price sheet → its name
+        if name:
+            out['name'] = name
+        return jsonify(out)
     return jsonify({'found': where, 'ticker': sec.ticker, 'name': sec.name or '', 'currency': sec.currency,
                     'asset_class': sec.asset_class.name if sec.asset_class else '', 'price': sec.last_price})
+
+
+def _sheet_name(user, ticker):
+    """The name column C of the price sheet gave this ticker at the last read (no sheet call)."""
+    try:
+        names = json.loads(user.price_sheet_snapshot or '{}').get('names') or {}
+    except ValueError:
+        return None
+    return sheet_name_for(ticker, names)
 
 
 # ---------------------------------------------------------------------------
@@ -784,9 +856,21 @@ def securities():
         .all()
     )
     prefs = SecurityPreference.query.filter_by(portfolio_id=P.id).all()
+    # Phase-outs: which securities each one is moving into, across accounts.
+    phase_targets = {}
+    phasing = [s for s in all_securities if s.is_phasing_out]
+    if phasing:
+        from rebalancer import _buy_levels, replacement_map
+        accounts = _p_accounts()
+        levels = _buy_levels(P, accounts, all_securities)
+        pref_map = {p.security_id: p for p in prefs}
+        for s in phasing:
+            m = replacement_map(P, s, accounts, all_securities, levels, pref_map)
+            phase_targets[s.id] = sorted({new.ticker for new, problem in m.values() if new and not problem})
     return render_template(
         'securities.html',
         securities=all_securities,
+        phase_targets=phase_targets,
         preferences={p.security_id: p for p in prefs},
         accounts=_p_accounts(),
         restriction_types=[
@@ -862,9 +946,16 @@ def edit_security(security_id):
         if not ticker or _ticker_taken(security.portfolio_id, ticker, exclude_id=security.id):
             flash(f'{ticker or "Ticker"} is missing or already in this portfolio.', 'error')
             return redirect(url_for('edit_security', security_id=security.id))
+        new_class = _asset_class_from_form() or security.asset_class_id
+        plan, problem = _migration_from_form(security, new_class)
+        if problem:
+            db.session.rollback()          # the asset-class lookup may have created a class
+            flash(problem, 'error')
+            return redirect(url_for('edit_security', security_id=security.id))
         security.ticker = ticker
         security.name = request.form.get('name')
-        security.asset_class_id = _asset_class_from_form() or security.asset_class_id
+        security.asset_class_id = new_class
+        _apply_migration_plan(security, plan)
         security.currency = request.form.get('currency', 'CAD')
         security.auto_update_price = request.form.get('auto_update_price') == 'on'
         security.is_illiquid = request.form.get('is_illiquid') == 'on'
@@ -873,18 +964,149 @@ def edit_security(security_id):
             set_security_price(security, float(request.form['price']))
         db.session.commit()
         flash(f'Security {security.ticker} updated successfully.', 'success')
+        for w in _migration_warnings(security):
+            flash(w, 'warning')
         return redirect(url_for('securities'))
+    overrides = {r.account_id: ('keep' if r.replacement_id is None else r.replacement_id)
+                 for r in security.account_replacements}
+    accounts = _p_accounts()
     return render_template(
         'edit_security.html',
         security=security,
         asset_classes=_p_asset_classes(),
+        accounts=accounts,
+        overrides=overrides,
+        resolved=_replacement_preview(security, accounts) if security.is_phasing_out else {},
+        auto_preview=_auto_preview(security, accounts),
+        replacement_options=[s for s in _p_securities()
+                             if s.id != security.id and s.asset_class_id == security.asset_class_id
+                             and not s.is_phasing_out],
     )
+
+
+def _predecessors(security):
+    """Securities that this one replaces – by default or in some account."""
+    from models import SecurityReplacement
+    via_override = [r.security for r in SecurityReplacement.query.filter_by(replacement_id=security.id).all()]
+    out = {s.id: s for s in list(security.replacing) + via_override if s.id != security.id}
+    return sorted(out.values(), key=lambda s: s.ticker)
+
+
+def _migration_from_form(security, asset_class_id):
+    """Read the phase-out fields: a default replacement (replaced_by_id) and per-account
+    choices (acct_repl_<account id>: '' = use the default, 'keep' = keep it in that account,
+    or a security id). Returns ({'default': Security|None, 'accounts': {account_id: Security|'keep'}},
+    error message or None). Every replacement must be another security of the same portfolio
+    and asset class that isn't itself being phased out (no chains)."""
+    predecessors = _predecessors(security)
+    if any(s.asset_class_id != asset_class_id for s in predecessors):
+        return None, (f'{security.ticker} is the replacement for ' + ', '.join(s.ticker for s in predecessors)
+                      + ' – a replacement has to stay in the same asset class.')
+    cache = {}
+
+    def pick(raw):
+        if raw in cache:
+            return cache[raw]
+        new = _get(Security, raw)
+        if new.id == security.id:
+            raise EntryError("A security can't replace itself.")
+        if new.asset_class_id != asset_class_id:
+            raise EntryError(f'{new.ticker} is in {new.asset_class.name if new.asset_class else "another asset class"}. '
+                             'Phase out into a security of the same asset class – to move money between asset '
+                             'classes, change the targets instead.')
+        if new.is_phasing_out:
+            raise EntryError(f'{new.ticker} is itself being phased out – pick the security it is moving to.')
+        cache[raw] = new
+        return new
+
+    plan = {'default': None, 'auto': False, 'accounts': {}}
+    try:
+        raw = (request.form.get('replaced_by_id') or '').strip()
+        plan['auto'] = raw == 'auto'
+        plan['default'] = pick(raw) if raw and raw != 'auto' else None
+        for acc in _p_accounts():
+            raw = (request.form.get(f'acct_repl_{acc.id}') or '').strip()
+            if raw == 'keep':
+                plan['accounts'][acc.id] = 'keep'
+            elif raw:
+                plan['accounts'][acc.id] = pick(raw)
+    except EntryError as exc:
+        return None, str(exc)
+    if any(v != 'keep' for v in plan['accounts'].values()) or plan['default'] or plan['auto']:
+        if predecessors:
+            return None, (f'{security.ticker} is the replacement for ' + ', '.join(s.ticker for s in predecessors)
+                          + '. Point those at the new security first.')
+    return plan, None
+
+
+def _apply_migration_plan(security, plan):
+    from models import SecurityReplacement
+    default = plan['default']
+    security.replaced_by_id = default.id if default else None
+    security.phase_out_auto = plan['auto']
+    wanted = {}
+    for acc_id, choice in plan['accounts'].items():
+        rid = None if choice == 'keep' else choice.id
+        if default and rid == default.id:
+            continue                      # same as the fixed default: no override needed
+        if choice == 'keep' and not (default or plan['auto']):
+            continue                      # nothing to keep it from
+        wanted[acc_id] = rid
+    existing = {r.account_id: r for r in security.account_replacements}
+    for acc_id, r in existing.items():
+        if acc_id not in wanted:
+            security.account_replacements.remove(r)
+    for acc_id, rid in wanted.items():
+        if acc_id in existing:
+            existing[acc_id].replacement_id = rid
+        else:
+            security.account_replacements.append(SecurityReplacement(account_id=acc_id, replacement_id=rid))
+    db.session.flush()
+    db.session.expire(security, ['account_replacements', 'replaced_by'])
+    active = security.is_phasing_out
+    security.migration_sl_link = request.form.get('migration_sl_link') == 'on' if active else True
+
+
+def _migration_warnings(security):
+    """Accounts where the chosen replacement can't be bought (account restrictions) – the
+    phase-out pauses there, so say so now rather than only in the next plan."""
+    if not security.is_phasing_out:
+        return []
+    accounts = _p_accounts()
+    out = []
+    preview = _replacement_preview(security, accounts)
+    for acc in accounts:
+        new, problem = preview.get(acc.id, (None, None))
+        if problem:
+            out.append(f'{security.ticker} won\'t be phased out in {acc.name}: {problem}. '
+                       + ('Set up a preference for that account on the Securities page, or pick a replacement '
+                          'for it.' if new is None else f'Pick another replacement for {acc.name} or change '
+                          f'{new.ticker}\'s restrictions.'))
+    return out
+
+
+def _replacement_preview(security, accounts):
+    """{account_id: (replacement, problem)} for display – prices aren't checked here."""
+    from rebalancer import replacement_map
+    return replacement_map(current_portfolio(), security, accounts, _p_securities())
+
+
+def _auto_preview(security, accounts):
+    """What the automatic choice would pick per account: {account_id: ticker or None}."""
+    from rebalancer import replacement_map
+    m = replacement_map(current_portfolio(), security, accounts, _p_securities(), auto_only=True)
+    return {a.id: (m[a.id][0].ticker if a.id in m and m[a.id][0] else None) for a in accounts}
 
 
 @app.route('/securities/<int:security_id>/delete', methods=['POST'])
 @login_required
 def delete_security(security_id):
     s = _get(Security, security_id)
+    from models import SecurityReplacement
+    Security.query.filter_by(replaced_by_id=s.id).update({'replaced_by_id': None})   # ends those migrations
+    # An account that was to move into it keeps the old security there instead – never
+    # silently switched to some other replacement.
+    SecurityReplacement.query.filter_by(replacement_id=s.id).update({'replacement_id': None})
     RebalanceTransaction.query.filter_by(security_id=s.id, executed=False).delete()
     PendingRedemption.query.filter_by(security_id=s.id).delete()
     db.session.delete(s)
@@ -1040,11 +1262,12 @@ def _plan_summary():
         return None
 
 
-def _regenerate_plan(override=None):
-    """Run the optimiser and remember the summary (and any taxable-sell opt-in)."""
+def _regenerate_plan(override=None, loss_switch=False):
+    """Run the optimiser and remember the summary (and any taxable-sell / loss-switch opt-in)."""
     P = current_portfolio()
-    txns, summary = generate_plan(P, taxable_override=override)
+    txns, summary = generate_plan(P, taxable_override=override, loss_switch=loss_switch)
     summary['override'] = override
+    summary['loss_switch_accepted'] = bool(loss_switch)
     summary['generated_at'] = datetime.utcnow().isoformat() + 'Z'
     summary['prices_as_of'] = (current_user.prices_updated_at.isoformat() + 'Z'
                                if current_user.prices_updated_at else None)
@@ -1058,6 +1281,8 @@ def _regenerate_plan(override=None):
 def generate_rebalance():
     # 'allow' comes from the "include taxable sells" button on the Ask-mode offer
     override = request.form.get('taxable') if request.form.get('taxable') in ('allow', 'never') else None
+    # '1' comes from the "include the loss switches" button on the loss-switch offer
+    loss_switch = request.form.get('loss_switch') == '1'
     # Share counts and cash use come straight from prices, so don't plan on stale ones.
     if prices_stale(current_user):
         try:
@@ -1066,7 +1291,7 @@ def generate_rebalance():
             db.session.rollback()
             flash(f'Prices could not be updated ({exc}) – the plan uses the last prices you have.', 'warning')
     try:
-        txns = _regenerate_plan(override)
+        txns = _regenerate_plan(override, loss_switch=loss_switch)
         flash(f'Generated {len(txns)} rebalance transactions', 'success')
     except Exception as exc:
         log.exception('Error generating rebalance plan')
@@ -1080,7 +1305,7 @@ def generate_rebalance():
 def _regenerate_after_change(message):
     try:
         prev = _plan_summary() or {}
-        _regenerate_plan(prev.get('override'))
+        _regenerate_plan(prev.get('override'), loss_switch=bool(prev.get('loss_switch_accepted')))
         flash(message, 'success')
     except Exception as exc:
         log.exception('Plan regeneration failed: %s', exc)
@@ -1326,7 +1551,7 @@ def execute_rebalance_transaction(transaction_id):
         # Regen is best-effort — don't let it mask the successful trade
         try:
             prev = _plan_summary() or {}
-            _regenerate_plan(prev.get('override'))
+            _regenerate_plan(prev.get('override'), loss_switch=bool(prev.get('loss_switch_accepted')))
         except Exception as regen_exc:
             # The remaining trades were planned together with the one just executed and
             # may no longer make sense on their own – don't leave half a plan on screen.
@@ -1382,6 +1607,14 @@ def update_settings():
     P.balanced_threshold, P.trade_cost = threshold, trade_cost
     mode = request.form.get('taxable_sell_mode', 'ask')
     P.taxable_sell_mode = mode if mode in ('never', 'ask', 'allow') else 'ask'
+    P.allow_loss_sells = request.form.get('allow_loss_sells') == 'on'
+    raw = (request.form.get('loss_switch_min_pct') or '').strip().rstrip('%')
+    if raw:
+        try:
+            P.loss_switch_min_pct = max(1.0, min(float(raw), 100.0))
+        except ValueError:
+            flash('Loss-switch threshold must be a percentage', 'error')
+            return redirect(url_for('settings'))
     P.sl_link_portfolio_id = link
     price_sheet_id = request.form.get('price_sheet_id', '').strip()
     if price_sheet_id and price_sheet_id != current_user.price_sheet_id:
@@ -1457,11 +1690,20 @@ def _copy_setup(src, dst):
         ac_map[ac.id] = AssetClass(portfolio_id=dst.id, name=ac.name)
         db.session.add(ac_map[ac.id])
     db.session.flush()
+    sec_map = {}
     for sec in src.securities:
-        db.session.add(Security(
+        sec_map[sec.id] = Security(
             portfolio_id=dst.id, ticker=sec.ticker, name=sec.name, asset_class_id=ac_map[sec.asset_class_id].id,
             currency=sec.currency, auto_update_price=sec.auto_update_price,
-            is_illiquid=sec.is_illiquid, is_managed=sec.is_managed, last_price=sec.last_price))
+            is_illiquid=sec.is_illiquid, is_managed=sec.is_managed, last_price=sec.last_price,
+            migration_sl_link=sec.migration_sl_link)
+        db.session.add(sec_map[sec.id])
+    db.session.flush()
+    # Default replacements point at the copies, never across portfolios. Per-account
+    # overrides aren't copied: the new portfolio has its own accounts.
+    for sec in src.securities:
+        if sec.replaced_by_id in sec_map:
+            sec_map[sec.id].replaced_by_id = sec_map[sec.replaced_by_id].id
     for t in src.targets:
         db.session.add(Target(user_id=dst.user_id, portfolio_id=dst.id,
                               asset_class_id=ac_map[t.asset_class_id].id, target_percentage=t.target_percentage))
@@ -1660,6 +1902,12 @@ def _backfill_prices():
 
 def _init_db():
     with app.app_context():
+        try:
+            check_database_present(db.engine.url)
+        except RuntimeError as e:
+            # gunicorn's error log is a file under /app/logs; stderr reaches `docker logs` too.
+            print(e, file=sys.stderr, flush=True)
+            raise
         db.create_all()
         migrations.run_all()
         _backfill_prices()

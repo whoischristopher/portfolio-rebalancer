@@ -135,8 +135,9 @@
       prefill(row, info);
       if (note) note.textContent = `Details copied from ${info.ticker} in your other portfolio – check them.`;
     } else {
-      prefill(row, { currency: info.currency });
-      if (note) note.textContent = 'Asset class is required; a new name creates that class. Price is optional if your price sheet has this ticker.';
+      prefill(row, { currency: info.currency, name: info.name });
+      if (note) note.textContent = (info.name ? 'Name taken from your price sheet. ' : '')
+        + 'Asset class is required; a new name creates that class. Price is optional if your price sheet has this ticker.';
     }
   }
 
@@ -152,6 +153,21 @@
   document.addEventListener('change', (e) => {
     if (e.target.matches('.f-ticker')) checkTicker(e.target.closest('.entry-row'));
   });
+
+  /* ---------- Edit security: phase-out options only matter with a replacement ---------- */
+  const migSels = document.querySelectorAll('[data-migration-select]');
+  if (migSels.length) {
+    const opts = document.querySelector('[data-migration-options]');
+    const active = () => [...migSels].some((s) => s.value && s.value !== 'keep');
+    const preview = document.querySelector('[data-auto-preview]');
+    const main = document.querySelector('#replaced_by_id');
+    const sync = () => {
+      if (opts) opts.classList.toggle('hidden', !active());
+      if (preview && main) preview.classList.toggle('hidden', main.value !== 'auto');
+    };
+    migSels.forEach((s) => s.addEventListener('change', sync));
+    sync();
+  }
 
   /* ---------- Toggle panels ---------- */
   document.addEventListener('click', (e) => {

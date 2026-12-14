@@ -8,7 +8,8 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from services.optimizer import AccountIn, PositionIn, Problem, SecurityIn, solve  # noqa: E402
+from services.optimizer import (AccountIn, PositionIn, Problem, SecurityIn, loss_switch_candidates,  # noqa: E402
+                                solve)
 
 FX = 1.38
 CA, US, INTL, BD = 1, 2, 3, 4
@@ -352,3 +353,213 @@ def test_illiquid_underweight_can_still_be_bought():
     res = solve(p)
     assert any(t.action == "BUY" and t.security_id == 105 for t in res.trades)
     assert res.effective_targets[5] == 5
+
+
+# --------------------------------------------------------------------------- #
+# Phasing out one security in favour of another (gradual migration)
+# --------------------------------------------------------------------------- #
+VEQT_OLD, XEQT_NEW = 20, 21
+EQ = CA
+
+
+ALT = 22          # a second replacement, e.g. a US-listed fund for the RRSP
+
+
+def _migration_problem(accounts, positions, *, sl_link=True, targets=None, replaced_in=None, **kw):
+    grp = VEQT_OLD if sl_link else None
+    secs = [SecurityIn(VEQT_OLD, "OLD", EQ, 40, 40, "CAD", sl_group=grp,
+                       replaced_in=replaced_in if replaced_in is not None else {a.id: XEQT_NEW for a in accounts}),
+            SecurityIn(XEQT_NEW, "NEW", EQ, 30, 30, "CAD", sl_group=grp),
+            SecurityIn(ALT, "ALT", EQ, 50, 50, "CAD", sl_group=grp),
+            SecurityIn(ZAG, "ZAG", BD, 14, 14, "CAD")]
+    kw.setdefault("buy_levels", {(a.id, s.id): 0 for a in accounts for s in secs})
+    return Problem(accounts=accounts, securities=secs, positions=positions,
+                   targets=targets or {EQ: 80, BD: 20}, class_names=NAMES, **kw)
+
+
+def test_phased_out_security_is_never_bought():
+    # Equity under target with cash to spend: the buy goes to the replacement.
+    accts = [AccountIn(TFSA, "TFSA", False, 5000)]
+    pos = [PositionIn(TFSA, VEQT_OLD, 200), PositionIn(TFSA, ZAG, 400)]
+    res = solve(_migration_problem(accts, pos))
+    buys = {t.security_id for t in trades_by(res, "BUY")}
+    assert VEQT_OLD not in buys and XEQT_NEW in buys
+    assert any("Phasing out OLD → NEW" in n for n in res.notes)
+
+
+def test_sells_go_to_the_phased_out_security_first():
+    # Equity over target in a registered account holding both: trim the old one.
+    accts = [AccountIn(TFSA, "TFSA", False, 0)]
+    pos = [PositionIn(TFSA, VEQT_OLD, 300), PositionIn(TFSA, XEQT_NEW, 400), PositionIn(TFSA, ZAG, 100)]
+    res = solve(_migration_problem(accts, pos))
+    sells = trades_by(res, "SELL")
+    assert sells and {t.security_id for t in sells} == {VEQT_OLD}
+
+
+def test_tax_still_wins_over_migration_in_taxable_accounts():
+    # Old has a large gain, new has none: trimming equity sells the new one, not the old.
+    accts = [AccountIn(NR, "Non-Reg", True, 0)]
+    pos = [PositionIn(NR, VEQT_OLD, 300, book_value=3000), PositionIn(NR, XEQT_NEW, 400, book_value=12000),
+           PositionIn(NR, ZAG, 100, book_value=1400)]
+    res = solve(_migration_problem(accts, pos))
+    sells = {t.security_id for t in trades_by(res, "SELL")}
+    assert VEQT_OLD not in sells and XEQT_NEW in sells
+    assert any("in taxable accounts" in n for n in res.notes)
+
+
+def test_gradual_mode_adds_no_trades_to_a_balanced_portfolio():
+    accts = [AccountIn(TFSA, "TFSA", False, 0)]
+    pos = [PositionIn(TFSA, VEQT_OLD, 200), PositionIn(TFSA, ZAG, 143)]     # 8000 / 2002 ≈ 80/20
+    res = solve(_migration_problem(accts, pos))
+    assert res.trades == []
+    note = next(n for n in res.notes if n.startswith("Phasing out OLD"))
+    assert "in registered accounts" in note and "needs trimming" in note
+
+
+def test_no_switch_inside_an_account_even_when_both_are_held():
+    # TFSA holds OLD and NEW, nothing to rebalance: closing a position isn't worth a swap.
+    accts = [AccountIn(TFSA, "TFSA", False, 0)]
+    pos = [PositionIn(TFSA, VEQT_OLD, 100), PositionIn(TFSA, XEQT_NEW, 133), PositionIn(TFSA, ZAG, 143)]
+    res = solve(_migration_problem(accts, pos, targets={EQ: 79.95, BD: 20.05}))
+    assert res.trades == []
+
+
+def test_no_same_class_swap_without_a_phase_out():
+    # Two bond funds in one TFSA, nothing to rebalance: the position-count saving used to
+    # sell one outright and buy the other. Not any more.
+    accts = [AccountIn(TFSA, "TFSA", False, 0)]
+    secs = [SecurityIn(XIC, "XIC", CA, 56.75, 56.75, "CAD"), SecurityIn(ZAG, "ZAG", BD, 13.5, 13.5, "CAD"),
+            SecurityIn(XEF, "XLB", BD, 17.93, 17.93, "CAD")]
+    pos = [PositionIn(TFSA, XIC, 1000), PositionIn(TFSA, ZAG, 300), PositionIn(TFSA, XEF, 877)]
+    bd = (300 * 13.5 + 877 * 17.93) / (1000 * 56.75 + 300 * 13.5 + 877 * 17.93) * 100
+    p = Problem(accounts=accts, securities=secs, positions=pos, targets={CA: 100 - bd, BD: bd},
+                class_names=NAMES, buy_levels={(TFSA, s.id): 0 for s in secs})
+    assert solve(p).trades == []
+
+
+def test_loss_switch_candidates_and_accepted_switch():
+    accts = [AccountIn(NR, "Non-Reg", True, 0), AccountIn(TFSA, "TFSA", False, 0)]
+    pos = [PositionIn(NR, VEQT_OLD, 100, book_value=5200),     # worth 4000: 23% loss
+           PositionIn(TFSA, VEQT_OLD, 100), PositionIn(TFSA, ZAG, 143)]
+    tg = {EQ: 84.85, BD: 15.15}
+    # Treated as identical: no candidate (the loss would be denied).
+    assert loss_switch_candidates(_migration_problem(accts, pos, targets=tg), 20) == []
+    p = _migration_problem(accts, pos, sl_link=False, targets=tg)
+    c = loss_switch_candidates(p, 20)
+    assert [(x["account_id"], x["ticker"], x["replacement"]) for x in c] == [(NR, "OLD", "NEW")]
+    assert round(c[0]["loss"]) == 1200 and round(c[0]["loss_pct"]) == 23
+    assert loss_switch_candidates(p, 25) == []                               # below the threshold
+    assert not trades_by(solve(p), account=NR)                                # not without asking
+    p.loss_switch = {(NR, VEQT_OLD)}
+    res = solve(p)
+    nr = {(t.action, t.security_id): t for t in trades_by(res, account=NR)}
+    assert nr[("SELL", VEQT_OLD)].quantity == 100 and nr[("SELL", VEQT_OLD)].realized_gain == pytest.approx(-1200)
+    assert ("BUY", XEQT_NEW) in nr
+    assert all(t.security_id != VEQT_OLD for t in trades_by(res, "SELL", TFSA))   # registered: gradual
+    assert any("Switched now at a loss in Non-Reg" in n for n in res.notes)
+    # A recent buy of OLD would make the loss superficial: no candidate.
+    p.loss_switch, p.recent_buys = set(), {VEQT_OLD}
+    assert loss_switch_candidates(p, 20) == []
+
+
+def test_replacement_counts_as_identical_for_superficial_loss():
+    # Bonds can only be bought in the taxable account, so filling them means selling OLD
+    # there – at a loss. The TFSA's cash would go to NEW. Treated as identical property,
+    # both can't happen in one plan (the loss would be superficial).
+    accts = [AccountIn(NR, "Non-Reg", True, 0), AccountIn(TFSA, "TFSA", False, 12000)]
+    pos = [PositionIn(NR, VEQT_OLD, 300, book_value=15000)]
+    lv = {(NR, VEQT_OLD): 0, (NR, XEQT_NEW): 0, (NR, ZAG): 0, (TFSA, XEQT_NEW): 0}
+    outcome = {}
+    for sl_link in (True, False):
+        res = solve(_migration_problem(accts, pos, sl_link=sl_link, targets={EQ: 50, BD: 50}, buy_levels=lv))
+        loss_sold = any(t.security_id == VEQT_OLD and t.action == "SELL" and (t.realized_gain or 0) < 0
+                        for t in res.trades)
+        new_bought = any(t.security_id == XEQT_NEW and t.action == "BUY" for t in res.trades)
+        outcome[sl_link] = (loss_sold, new_bought)
+    assert outcome[False] == (True, True)            # not identical: switch and fill bonds in one go
+    assert outcome[True] != (True, True)             # identical: never both in the same plan
+
+
+def test_different_replacement_per_account():
+    # New money: the RRSP buys ALT, the TFSA buys NEW.
+    accts = [AccountIn(RRSP, "RRSP", False, 3000), AccountIn(TFSA, "TFSA", False, 3000)]
+    pos = [PositionIn(RRSP, VEQT_OLD, 100), PositionIn(TFSA, VEQT_OLD, 100),
+           PositionIn(RRSP, ZAG, 143)]
+    res = solve(_migration_problem(accts, pos, targets={EQ: 87, BD: 13},
+                                   replaced_in={RRSP: ALT, TFSA: XEQT_NEW}))
+    buys = {(t.account_id, t.security_id) for t in trades_by(res, "BUY")}
+    assert (RRSP, ALT) in buys and (TFSA, XEQT_NEW) in buys
+    assert (RRSP, XEQT_NEW) not in buys and (TFSA, ALT) not in buys
+    note = next(n for n in res.notes if n.startswith("Phasing out OLD"))
+    assert "NEW (ALT in RRSP)" in note or "ALT (NEW in TFSA)" in note
+
+
+def test_phase_out_only_in_some_accounts():
+    # Phased out in the TFSA only: the RRSP may still buy OLD, and its OLD isn't counted as "left".
+    accts = [AccountIn(RRSP, "RRSP", False, 3000), AccountIn(TFSA, "TFSA", False, 3000)]
+    pos = [PositionIn(RRSP, VEQT_OLD, 100), PositionIn(TFSA, VEQT_OLD, 100), PositionIn(RRSP, ZAG, 200)]
+    lv = {(a, s): 0 for a in (RRSP, TFSA) for s in (VEQT_OLD, XEQT_NEW, ZAG)}
+    res = solve(_migration_problem(accts, pos, targets={EQ: 80, BD: 20}, replaced_in={TFSA: XEQT_NEW},
+                                   buy_levels=lv))
+    assert not [t for t in trades_by(res, "BUY", TFSA) if t.security_id == VEQT_OLD]
+    assert [t for t in trades_by(res, "BUY", RRSP) if t.security_id == VEQT_OLD]    # held there, still bought
+    tfsa = {(t.action, t.security_id) for t in trades_by(res, account=TFSA)}
+    assert not {("SELL", VEQT_OLD), ("BUY", XEQT_NEW)} <= tfsa                 # no swap inside the TFSA
+    # Only the TFSA's OLD (worth $4,000) counts as left to phase out, not the RRSP's.
+    note = next(n for n in res.notes if n.startswith("Phasing out OLD"))
+    assert "in registered accounts" in note and "$8,000" not in note
+
+
+# --------------------------------------------------------------------------- #
+# Stage 3: prefer selling taxable holdings at a loss over registered ones
+# --------------------------------------------------------------------------- #
+def _loss_problem(**kw):
+    # Bonds are over target and equity under. Either account can fix it (sell ZAG, buy XIC);
+    # the taxable account's ZAG is at a loss (book 2000, worth 1400), the TFSA's has no tax effect.
+    accts = [AccountIn(TFSA, "TFSA", False, 0), AccountIn(NR, "Non-Reg", True, 0)]
+    pos = [PositionIn(TFSA, ZAG, 100), PositionIn(TFSA, XIC, 50),
+           PositionIn(NR, ZAG, 100, book_value=2000), PositionIn(NR, XIC, 50, book_value=2000)]
+    lv = {(a, s): 0 for a in (TFSA, NR) for s in (XIC, ZAG)}
+    kw.setdefault("allow_taxable_sells", True)
+    return problem(accts, pos, {CA: 70, BD: 30}, buy_levels=lv, **kw)
+
+
+def test_prefers_selling_the_taxable_loser():
+    res = solve(_loss_problem())
+    sells = trades_by(res, "SELL")
+    assert sells and {t.account_id for t in sells} == {NR}
+    assert res.realized_loss > 0 and res.realized_gain < 0
+    assert any("capital losses" in n and "30 days" in n for n in res.notes)
+    assert not [t for t in trades_by(res, "BUY") if t.security_id == ZAG]     # no buy-back
+
+
+def test_loss_preference_adds_no_trades():
+    base = solve(_loss_problem(prefer_loss_sales=False))
+    res = solve(_loss_problem())
+    assert len(res.trades) <= len(base.trades)
+    assert {k: round(v, 1) for k, v in res.drift_after.items()} == pytest.approx(
+        {k: round(v, 1) for k, v in base.drift_after.items()}, abs=0.15)
+
+
+def test_loss_sales_allowed_when_taxable_sells_are_not():
+    # Ask/Never mode with "loss sales without asking": the loser may be sold, a gain may not.
+    res = solve(_loss_problem(allow_taxable_sells=False, allow_loss_sells=True))
+    assert {t.account_id for t in trades_by(res, "SELL")} == {NR}
+    res = solve(_loss_problem(allow_taxable_sells=False, allow_loss_sells=False))
+    assert NR not in {t.account_id for t in trades_by(res, "SELL")}
+
+
+def test_balanced_portfolio_is_not_traded_for_a_loss():
+    accts = [AccountIn(NR, "Non-Reg", True, 0)]
+    pos = [PositionIn(NR, ZAG, 300, book_value=6000), PositionIn(NR, XIC, 245, book_value=9000)]
+    res = solve(problem(accts, pos, {CA: 70, BD: 30}, allow_loss_sells=True))     # 9800 / 4200 = 70/30
+    assert res.trades == []
+
+
+def test_managed_sleeve_never_counts_as_a_loss_sale():
+    secs = securities()
+    secs[4] = SecurityIn(ZAG, "ZAG", BD, 14, 14, "CAD", managed=True)
+    p = _loss_problem(allow_taxable_sells=False, allow_loss_sells=True)
+    p.securities = secs
+    res = solve(p)
+    assert NR not in {t.account_id for t in trades_by(res, "SELL") if t.security_id == ZAG}

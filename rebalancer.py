@@ -9,7 +9,8 @@ The maths lives in services/optimizer.py (pure, unit-tested).  This module:
   4. returns a JSON-serialisable summary for the Rebalance page.
 
 Taxable-sell modes (Portfolio.taxable_sell_mode):
-  never – sells only happen in registered accounts
+  never – sells only happen in registered accounts (plus, with Portfolio.allow_loss_sells,
+          taxable holdings at a loss – they realise no gain)
   allow – taxable sells are allowed (still minimised via realised-gain cost)
   ask   – plan WITHOUT taxable sells; if some asset class is still outside its
           band, also solve WITH them and offer that plan (gain realised, trades,
@@ -26,7 +27,9 @@ from extensions import db
 from models import (Account, Holding, PendingRedemption, RebalanceTransaction,
                     Security, SecurityPreference, Target)
 from services.fx import convert_to_base, get_exchange_rates
-from services.optimizer import AccountIn, PositionIn, Problem, SecurityIn, solve
+from dataclasses import replace
+
+from services.optimizer import AccountIn, PositionIn, Problem, SecurityIn, loss_switch_candidates, solve
 from services.prices import normalize_ticker
 
 log = logging.getLogger(__name__)
@@ -98,6 +101,8 @@ def build_problem(portfolio, exchange_rates, allow_taxable_sells: bool) -> tuple
     if unpriced:
         notes.append("No price for " + ", ".join(sorted(unpriced)) +
                      " (not held and not in your price sheet) – they can't be bought this time.")
+    levels = _buy_levels(portfolio, accounts, securities)
+    sl_groups = _apply_migrations(portfolio, sec_in, securities, accounts, levels, notes)
 
     acc_in = [AccountIn(
         id=a.id, name=a.name, taxable=not a.is_registered, currency=a.currency or base,
@@ -125,21 +130,143 @@ def build_problem(portfolio, exchange_rates, allow_taxable_sells: bool) -> tuple
                      "(treated as already redeemed).")
 
     recent_buys, recent_loss_sells = _superficial_loss_history(portfolio, notes)
+    # A phased-out security and its replacements treated as identical property: a recent
+    # buy or loss sale of any of them counts for all.
+    for group in sl_groups:
+        for seen in (recent_buys, recent_loss_sells):
+            if seen & group:
+                seen |= group
 
     problem = Problem(
         accounts=acc_in, securities=sec_in, positions=pos_in,
         targets={t.asset_class_id: t.target_percentage for t in targets},
         class_names={t.asset_class_id: t.asset_class.name for t in targets},
-        buy_levels=_buy_levels(portfolio, accounts, securities),
+        buy_levels=levels,
         threshold_pp=portfolio.balanced_threshold if portfolio.balanced_threshold is not None else 0.5,
         trade_cost=portfolio.trade_cost or 0.0,
         allow_taxable_sells=allow_taxable_sells,
+        allow_loss_sells=portfolio.allow_loss_sells is not False,
         recent_buys=recent_buys,
         recent_loss_sells=recent_loss_sells,
         fractional_final=bool(portfolio.precision_rebalancing),
         base_currency=portfolio.base_currency or 'CAD',
     )
     return problem, notes
+
+
+def replacement_map(portfolio, security, accounts, securities, levels=None, prefs=None, priced_ids=None,
+                    auto_only=False) -> dict:
+    """Where *security* is being phased out, and into what: {account_id: (replacement, problem)}.
+
+    Per account: its own override wins (replacement None = keep it there); otherwise the
+    fixed default (replaced_by); otherwise, with phase_out_auto, the security of the same
+    asset class the account preferences favour in that account:
+      lowest priority level there (Restricted-to → 0, Prioritized P1/P2/P3 → 0/1/2,
+      unlisted → 3, no preference → 0), then one whose preference names this account
+      (more specific than "unrestricted"), then the most already held in that account,
+      then in the portfolio, then by ticker.
+    *problem* says why an explicit choice can't be used this time (unpriced, other class,
+    restricted there) or that automatic found nothing; accounts not phased out are left out.
+    priced_ids, if given, limits replacements to securities that can be bought this time.
+    auto_only: ignore the saved choices and show what the automatic choice would pick."""
+    if levels is None:
+        levels = _buy_levels(portfolio, accounts, securities)
+    if prefs is None:
+        prefs = {p.security_id: p for p in SecurityPreference.query.filter_by(portfolio_id=portfolio.id).all()}
+    held_in: dict[tuple[int, int], float] = {}
+    held_all: dict[int, float] = {}
+    for acc in accounts:
+        for h in acc.holdings:
+            v = h.quantity * (h.security.last_price or h.price or 0.0)
+            held_in[(acc.id, h.security_id)] = held_in.get((acc.id, h.security_id), 0.0) + v
+            held_all[h.security_id] = held_all.get(h.security_id, 0.0) + v
+    klass = security.asset_class.name if security.asset_class else "asset class"
+
+    def names_account(sec, acc_id):
+        pref = prefs.get(sec.id)
+        if not pref:
+            return False
+        cfg = pref.account_config or {}
+        if pref.restriction_type == "restricted_to_accounts":
+            return acc_id in cfg.get("allowed", [])
+        if pref.restriction_type == "prioritized_accounts":
+            return any(acc_id in cfg.get(f"priority_{n}", []) for n in (1, 2, 3))
+        return False
+
+    out = {}
+    for acc in accounts:
+        ov = None if auto_only else security.override_for(acc.id)
+        if not auto_only and (ov is not None or security.replaced_by_id):
+            new = ov.replacement if ov is not None else security.replaced_by
+            if new is None:
+                continue                                            # kept in this account
+            problem = None
+            if new.asset_class_id != security.asset_class_id:
+                problem = f"{new.ticker} isn't in the same asset class"
+            elif priced_ids is not None and new.id not in priced_ids:
+                problem = f"{new.ticker} has no price"
+            elif (acc.id, new.id) not in levels:
+                problem = f"{new.ticker} isn't allowed there (Securities → restrictions)"
+            out[acc.id] = (new, problem)
+        elif auto_only or security.phase_out_auto:
+            cands = [s for s in securities
+                     if s.id != security.id and s.asset_class_id == security.asset_class_id
+                     and not s.is_phasing_out and (acc.id, s.id) in levels
+                     and (priced_ids is None or s.id in priced_ids)]
+            if not cands:
+                out[acc.id] = (None, f"no other {klass} security can be bought there")
+                continue
+            best = min(cands, key=lambda s: (levels[(acc.id, s.id)], 0 if names_account(s, acc.id) else 1,
+                                             -held_in.get((acc.id, s.id), 0.0), -held_all.get(s.id, 0.0),
+                                             s.ticker))
+            out[acc.id] = (best, None)
+    return out
+
+
+def _apply_migrations(portfolio, sec_in, securities, accounts, levels, notes) -> list[set]:
+    """Mark phased-out securities on the optimiser's inputs, account by account (see
+    replacement_map). An account whose replacement can't be used this time is paused:
+    the old security is treated normally there and a note says why.
+    Returns groups of security ids to treat as identical for the superficial-loss rule."""
+    by_id = {s.id: s for s in sec_in}
+    prefs = {p.security_id: p for p in SecurityPreference.query.filter_by(portfolio_id=portfolio.id).all()}
+    acc_name = {a.id: a.name for a in accounts}
+    parent: dict[int, int] = {}
+
+    def find(x):
+        while parent.get(x, x) != x:
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+
+    for sec in securities:
+        if not sec.is_phasing_out or sec.id not in by_id:
+            continue
+        old = by_id[sec.id]
+        paused: dict[str, list[str]] = {}          # reason → account names
+        for acc_id, (new, problem) in replacement_map(portfolio, sec, accounts, securities, levels, prefs,
+                                                      priced_ids=set(by_id)).items():
+            if problem:
+                paused.setdefault(problem, []).append(acc_name[acc_id])
+                continue
+            old.replaced_in[acc_id] = new.id
+            if sec.migration_sl_link is not False:
+                union(old.id, new.id)
+        for reason, names in sorted(paused.items()):
+            notes.append(f"Phasing out {sec.ticker} is paused in {', '.join(sorted(names))}: {reason}, so "
+                         f"{sec.ticker} is treated as a normal holding there this time.")
+
+    groups: dict[int, set] = {}
+    for x in list(parent) + list(parent.values()):
+        groups.setdefault(find(x), set()).add(x)
+    for root, members in groups.items():
+        for m in members:
+            by_id[m].sl_group = root
+    return [g for g in groups.values() if len(g) > 1]
 
 
 def _managed_book_value_notes(portfolio) -> list[str]:
@@ -230,6 +357,7 @@ def _summarise(result, problem) -> dict:
         "trades": len(result.trades),
         "taxable_sells": result.taxable_sells,
         "realized_gain": round(result.realized_gain, 2),
+        "realized_loss": round(getattr(result, "realized_loss", 0.0), 2),
         "notes": result.notes,
         "status": result.status,
         "max_out_of_band": round(result.max_out_of_band, 2),
@@ -298,8 +426,12 @@ def redemption_options(portfolio, result, problem, exchange_rates) -> list:
     return out
 
 
-def generate_plan(portfolio, taxable_override: str | None = None) -> tuple[list, dict]:
-    """Solve, persist the plan, and return (transactions, summary)."""
+def generate_plan(portfolio, taxable_override: str | None = None, loss_switch: bool = False) -> tuple[list, dict]:
+    """Solve, persist the plan, and return (transactions, summary).
+
+    loss_switch: the user accepted the loss-switch offer – phased-out taxable holdings at
+    a loss of at least Portfolio.loss_switch_min_pct are sold now and replaced. Without
+    it, any such holdings are only offered (summary["loss_switch_offer"])."""
     mode = taxable_override or portfolio.taxable_sell_mode or "ask"
     if mode not in TAXABLE_MODES:
         mode = "ask"
@@ -308,15 +440,33 @@ def generate_plan(portfolio, taxable_override: str | None = None) -> tuple[list,
     problem, notes = build_problem(portfolio, fx, allow_taxable_sells=(mode == "allow"))
     if not problem.targets:
         raise ValueError("No targets defined – set asset-class targets first.")
+    min_pct = portfolio.loss_switch_min_pct if portfolio.loss_switch_min_pct is not None else 20.0
+    candidates = loss_switch_candidates(problem, min_pct)
+    switch_set = {(c["account_id"], c["security_id"]) for c in candidates}
+    if loss_switch and switch_set:
+        problem = replace(problem, loss_switch=switch_set)
     result = solve(problem)
     summary = _summarise(result, problem)
     summary["mode"] = mode
     summary["notes"] = notes + summary["notes"]
+    items = [{k: (round(v, 2) if isinstance(v, float) else v) for k, v in c.items()
+              if k in ("account", "ticker", "replacement", "value", "loss", "loss_pct")} for c in candidates]
+    if loss_switch and switch_set:
+        summary["loss_switch"] = items
+    elif candidates:
+        alt = solve(replace(problem, loss_switch=switch_set))
+        summary["loss_switch_offer"] = {
+            "items": items, "min_pct": min_pct,
+            "loss": round(sum(c["loss"] for c in candidates), 2),
+            "extra_trades": max(len(alt.trades) - len(result.trades), 0),
+        }
     summary["redemptions"] = redemption_options(portfolio, result, problem, fx)
 
     # Ask mode: would allowing taxable sells fix what's left?
     if mode == "ask" and result.out_of_band:
         alt_problem, _ = build_problem(portfolio, fx, allow_taxable_sells=True)
+        if loss_switch and switch_set:
+            alt_problem = replace(alt_problem, loss_switch=switch_set)
         alt = solve(alt_problem)
         if alt.taxable_sells and (len(alt.out_of_band) < len(result.out_of_band)
                                   or alt.max_out_of_band < result.max_out_of_band - 0.05):
