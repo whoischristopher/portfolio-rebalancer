@@ -137,6 +137,11 @@ class Holding(db.Model):
     # Date the book value was true (e.g. the statement date it was copied from). Matters
     # for provider-managed securities, whose ACB changes without any trade recorded here.
     book_value_as_of = db.Column(db.Date, nullable=True)
+    # How many broker accounts this holding is spread over, for a security with a
+    # per-account limit (Security.account_limit). E.g. PE in the TFSA held in two broker
+    # "TFSA – Private Equity" accounts because the first one reached its limit → 2, and
+    # the holding may grow to 2 × the limit. NULL/0 is read as 1.
+    broker_accounts = db.Column(db.Integer, nullable=True, default=1)
     notes = db.Column(db.Text)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -172,6 +177,23 @@ class Holding(db.Model):
         if self.book_value is None or self.book_value_as_of is None:
             return True
         return self.book_value_age_days > BOOK_VALUE_STALE_DAYS
+
+    @property
+    def broker_account_count(self):
+        return max(1, int(self.broker_accounts or 1))
+
+    @property
+    def limit_value(self):
+        """Most this holding may be worth (security currency) before the plan stops buying
+        it here – None when the security has no per-account limit."""
+        lim = self.security.account_limit
+        return None if not lim or lim <= 0 else lim * self.broker_account_count
+
+    @property
+    def limit_room(self):
+        """What can still be added before the limit (security currency, never negative)."""
+        lim = self.limit_value
+        return None if lim is None else max(0.0, lim - self.market_value)
 
     @property
     def ticker(self):
@@ -326,6 +348,10 @@ class Security(db.Model):
     # underlying stock trades are the real dispositions.
     is_managed = db.Column(db.Boolean, default=False)
     last_price = db.Column(db.Float, nullable=True)   # THE price (security currency); holdings mirror it
+    # Broker's maximum allocation per account, by market value, in the security's currency
+    # (e.g. $220k for a private equity fund held as its own broker account). The plan never
+    # buys a holding past account_limit × Holding.broker_accounts. NULL = no limit.
+    account_limit = db.Column(db.Float, nullable=True)
     # Gradual migration: this security is being phased out in favour of replaced_by (same
     # portfolio and asset class) – the DEFAULT replacement; account_replacements override
     # it per account (a different security, or "keep it here"). Where it's being replaced

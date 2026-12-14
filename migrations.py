@@ -49,6 +49,9 @@ ADDED_COLUMNS = [
     ('rebalance_transactions', 'trade_date', 'DATE'),
     ('rebalance_transactions', 'fx_rate', 'FLOAT'),
     ('rebalance_transactions', 'fx_rate_source', 'VARCHAR(20)'),
+    # Per-account maximum allocation (managed products such as private equity / credit)
+    ('securities', 'account_limit', 'FLOAT'),
+    ('holdings', 'broker_accounts', 'INTEGER DEFAULT 1'),
 ]
 
 # Tables scoped to a portfolio. Those with a user_id column are backfilled from it.

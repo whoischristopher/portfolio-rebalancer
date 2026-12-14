@@ -29,7 +29,8 @@ from models import (Account, Holding, PendingRedemption, RebalanceTransaction,
 from services.fx import convert_to_base, get_exchange_rates
 from dataclasses import replace
 
-from services.optimizer import AccountIn, PositionIn, Problem, SecurityIn, loss_switch_candidates, solve
+from services.optimizer import (AccountIn, HoldingLimit, PositionIn, Problem, SecurityIn, loss_switch_candidates,
+                                solve)
 from services.prices import normalize_ticker
 
 log = logging.getLogger(__name__)
@@ -129,6 +130,8 @@ def build_problem(portfolio, exchange_rates, allow_taxable_sells: bool) -> tuple
         notes.append("Units with a pending redemption request are left out of this plan "
                      "(treated as already redeemed).")
 
+    holding_limits = _holding_limits(accounts, securities, base, exchange_rates)
+
     recent_buys, recent_loss_sells = _superficial_loss_history(portfolio, notes)
     # A phased-out security and its replacements treated as identical property: a recent
     # buy or loss sale of any of them counts for all.
@@ -148,10 +151,33 @@ def build_problem(portfolio, exchange_rates, allow_taxable_sells: bool) -> tuple
         allow_loss_sells=portfolio.allow_loss_sells is not False,
         recent_buys=recent_buys,
         recent_loss_sells=recent_loss_sells,
+        holding_limits=holding_limits,
         fractional_final=bool(portfolio.precision_rebalancing),
         base_currency=portfolio.base_currency or 'CAD',
     )
     return problem, notes
+
+
+def _holding_limits(accounts, securities, base, exchange_rates) -> dict:
+    """{(account_id, security_id): HoldingLimit} for every security with a per-account
+    maximum allocation (Security.account_limit), in every account. The limit is by market
+    value: account_limit × the holding's broker_accounts (1 where it isn't held yet –
+    the first broker account for it would have to be opened). Units with a pending
+    redemption still count: they stay in the broker account until paid out."""
+    out = {}
+    for sec in securities:
+        if not sec.account_limit or sec.account_limit <= 0:
+            continue
+        price = sec.last_price
+        for acc in accounts:
+            rows = [h for h in acc.holdings if h.security_id == sec.id]
+            n = sum(h.broker_account_count for h in rows) if rows else 1
+            value = sum(h.quantity * (price or h.price or 0.0) for h in rows)
+            limit = sec.account_limit * n
+            to_base = lambda v: convert_to_base(v, sec.currency, base, exchange_rates)  # noqa: E731
+            out[(acc.id, sec.id)] = HoldingLimit(room=to_base(max(0.0, limit - value)), limit=to_base(limit),
+                                                 broker_accounts=n)
+    return out
 
 
 def replacement_map(portfolio, security, accounts, securities, levels=None, prefs=None, priced_ids=None,

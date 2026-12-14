@@ -64,6 +64,17 @@
   <p class="help {{ 'hidden' if not holding.account.is_registered }}" id="bv-none" style="margin: -0.25rem 0 1rem;">
     Book value isn't tracked in registered accounts.</p>
 
+  {% if holding.security.account_limit %}
+  <div class="form-group" style="max-width: 20rem;">
+    <label for="broker_accounts">Broker accounts holding it</label>
+    <input type="number" step="1" min="1" id="broker_accounts" name="broker_accounts" value="{{ holding.broker_account_count }}">
+    <small>{{ holding.security.ticker }} is limited to {{ holding.security.account_limit|money(holding.currency) }} per broker account.
+      If you opened another {{ holding.account.name }} account for it at the broker because the first one was full, count both here:
+      the plan then lets this holding grow to that many times the limit
+      (now {{ holding.limit_value|money(holding.currency) }}, {{ holding.limit_room|money(holding.currency) }} of room left).</small>
+  </div>
+  {% endif %}
+
   <div class="form-group">
     <label for="notes">Notes</label>
     <textarea id="notes" name="notes" rows="2" style="width: 100%;">{{ holding.notes or '' }}</textarea>

@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Maximum allocation per broker account.** For products the broker holds as accounts of their own with a cap on
+  each (e.g. private equity $220,000, private credit $440,000, by market value): Add/Edit security has *Maximum per
+  broker account*, and Edit holding has *Broker accounts holding it* (e.g. 2 when a second TFSA PE account was opened
+  because the first was full). The optimiser never buys a holding past limit × broker accounts – the fractional
+  final buy included – and spreads new money to other accounts with room. It never sells to get back under a limit.
+  Plan notes flag buys that fill a holding, buys into a holding spread over several broker accounts, and asset
+  classes left below target because every account is at its limit (open another broker account and raise the
+  count). Holdings shows the room left or an *at limit* badge; the limit is copied with a portfolio and included
+  in the holdings export. New columns `securities.account_limit` and `holdings.broker_accounts` are added on
+  startup.
 > **Upgrading:** nothing to do for an existing install. A **new** install must start once with
 > `ALLOW_NEW_DATABASE=1` (see README, Installation).
 

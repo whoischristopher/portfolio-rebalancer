@@ -62,7 +62,11 @@
                 <td class="text-right num">{{ '{:,.4f}'.format(holding.quantity).rstrip('0').rstrip('.') }}</td>
                 <td class="text-right num">{% if holding.price %}{{ holding.price|money(holding.currency) }}{% else %}<span class="badge badge-warn">no price</span>{% endif %}</td>
                 <td class="text-right num"><strong>{{ holding.market_value_in_base_currency(exchange_rates)|money }}</strong>
-                    {% if holding.currency != base_currency %}<span class="sub">{{ holding.market_value|money(holding.currency) }}</span>{% endif %}</td>
+                    {% if holding.currency != base_currency %}<span class="sub">{{ holding.market_value|money(holding.currency) }}</span>{% endif %}
+                    {% if holding.limit_value is not none %}
+                        {% if holding.limit_room < 0.01 %}<span class="badge badge-warn" title="At or over its limit of {{ holding.limit_value|money(holding.currency) }} ({{ holding.broker_account_count }} broker account{{ 's' if holding.broker_account_count != 1 }} × {{ holding.security.account_limit|money(holding.currency) }}) – the plan won't add to it. Open another broker account for it, then raise the count on this holding.">at limit</span>
+                        {% else %}<span class="sub" title="Limit {{ holding.limit_value|money(holding.currency) }}: {{ holding.broker_account_count }} broker account{{ 's' if holding.broker_account_count != 1 }} × {{ holding.security.account_limit|money(holding.currency) }}">{{ holding.limit_room|money(holding.currency) }} room</span>{% endif %}
+                    {% endif %}</td>
                 {% if not account.is_registered %}
                 <td class="text-right num">
                     {% if holding.book_value is not none %}{{ holding.book_value|money(holding.currency) }}

@@ -29,7 +29,8 @@ superficial losses in check. Built for Canadian investors (CAD base currency, US
 - Registered vs taxable accounts, with book value (ACB) tracked only where it matters for tax
 - Prices from your own Google Sheet (`GOOGLEFINANCE`), refreshed automatically when stale
 - An optimiser (mixed-integer program) that plans all trades at once: drift band, realised gains, trade count,
-  account preferences, superficial-loss rule, illiquid and provider-managed holdings
+  account preferences, superficial-loss rule, illiquid and provider-managed holdings, per-account maximum
+  allocations
 - Dashboard showing each asset class's drift from target against the balanced band
 - Amounts shown as `$` in the portfolio's base currency and `US$` (or `C$`) for the other currency
 
@@ -74,6 +75,15 @@ Securities and Targets can be edited on their own pages.
 - **Provider-managed** (e.g. a direct-indexing account held as one security at $1/unit): traded like any other
   taxable position, but the superficial-loss checks are skipped for it – the provider's underlying trades are the
   real dispositions – and its book value needs regular updates from your statements (see above).
+- **Maximum per broker account** (e.g. private equity $220,000, private credit $440,000): for products the broker
+  holds as accounts of their own, each capped at a market value. Set the limit on the security (in its currency) and,
+  on each holding, how many broker accounts it's spread over – e.g. 2 if you opened a second "TFSA – Private Equity"
+  account because the first was full. The plan never buys a holding past *limit × broker accounts*, uses other
+  accounts with room instead, and never sells to get back under (a holding that grew past it just stops taking new
+  money). Holdings shows the room left or an *at limit* badge; the plan notes buys that fill a holding, buys into a
+  holding spread over several broker accounts (put them in one with room), and an asset class left short because
+  every account is full – the cue to open another broker account and raise the count. A holding not yet held counts
+  as one broker account (you'd open it first).
 - **Phasing out (gradual migration)** – Edit security → *Replace with*: move from one security to another in the
   same asset class (e.g. a less tax-efficient ETF to a more efficient one). The phase-out is a **by-product of
   rebalancing**, never a rush:
