@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import logging
 from urllib.parse import urlparse
@@ -41,6 +42,7 @@ from services.prices import (
     same_security_elsewhere,
 )
 from rebalancer import generate_plan
+from services.db_guard import check_database_present
 from services.money import fmt_money
 from services.entry import (
     ACCOUNT_TYPES, CURRENCIES, NON_REGISTERED_ACCOUNT_TYPES, REGISTERED_ACCOUNT_TYPES, EntryError, lookup_elsewhere, parse_amount,
@@ -1900,6 +1902,12 @@ def _backfill_prices():
 
 def _init_db():
     with app.app_context():
+        try:
+            check_database_present(db.engine.url)
+        except RuntimeError as e:
+            # gunicorn's error log is a file under /app/logs; stderr reaches `docker logs` too.
+            print(e, file=sys.stderr, flush=True)
+            raise
         db.create_all()
         migrations.run_all()
         _backfill_prices()
