@@ -227,6 +227,7 @@ Runs as a single Docker container with a SQLite database in `./data`.
          - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
          - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET}
          - DATABASE_URL=sqlite:////app/data/portfolio.db   # 4 slashes = absolute path
+         - ALLOW_NEW_DATABASE=${ALLOW_NEW_DATABASE:-}   # first install only, see README
        volumes:
          - ./data:/app/data
          - ./logs:/app/logs
@@ -240,7 +241,37 @@ Runs as a single Docker container with a SQLite database in `./data`.
    ```
    (The `docker-compose.yml` in the repo also mounts the source tree into the container – handy for development,
    not needed to run it.)
-4. `docker compose up -d --build`, sign in, then set your price sheet ID in **Settings** and open **Quick start**.
+4. **First start only:** `ALLOW_NEW_DATABASE=1 docker compose up -d --build` (or add `ALLOW_NEW_DATABASE=1` to `.env`
+   and remove it once the app is up). Sign in, then set your price sheet ID in **Settings** and open **Quick start**.
+
+**Missing-database check.** In production (`FLASK_ENV=production`) the app refuses to start if the database file
+doesn't exist, instead of quietly creating an empty one. That turns a mis-mounted data folder into an obvious error
+(container exits; the reason is in `docker logs portfolio_rebalancer` and `logs/error.log`) rather than a
+"Your account has been created" welcome on a blank database while your data sits elsewhere. `ALLOW_NEW_DATABASE=1`
+is only for creating the database on a new install – leave it set and the check is off. Development (no
+`FLASK_ENV=production`) and the tests are unaffected.
+
+### Running as a Portainer stack
+Portainer resolves relative paths (`./data`, `./logs`, `.`) against its own stack folder (e.g.
+`/data/compose/<id>/`), not your clone, so a stack pasted from the repo's `docker-compose.yml` starts on an empty
+data folder. In the stack:
+- Use **absolute host paths** for the volumes, e.g. `/mnt/docker-config/portfolio-rebalancer/data:/app/data` and
+  `…/logs:/app/logs`.
+- Drop the source mount (`.:/app`) – under Portainer it would mount the empty stack folder over the code – or make it
+  absolute too if you want live code from your clone.
+- Don't use `build: .` in the stack: Portainer builds from its own copy in the stack folder, which can be far older
+  than your clone, and the old code then fails against your migrated database (e.g. `no such column:
+  users.base_currency`). Build from the clone under a tag of its own – `docker build -t portfolio-rebalancer:local .`
+  – and use `image: portfolio-rebalancer:local` in the stack. To upgrade: `git pull`, rebuild that tag, redeploy.
+  (Not `portfolio-rebalancer-web`: that's the name compose gives its own build, so a stack named
+  `portfolio-rebalancer` would overwrite it.)
+- Set `SECRET_KEY`, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` under the stack's **Environment variables** (your
+  `.env` isn't read).
+
+To check where a running container keeps its data:
+```
+docker inspect portfolio_rebalancer --format '{{range .Mounts}}{{.Source}} -> {{.Destination}}{{"\n"}}{{end}}'
+```
 
 ## Upgrading
 What changed in each release: [CHANGELOG.md](CHANGELOG.md).
@@ -261,7 +292,8 @@ SECRET_KEY=dev GOOGLE_CLIENT_ID=… GOOGLE_CLIENT_SECRET=… python app.py      
 python -m pytest tests/ -q
 ```
 Layout: `app.py` (routes), `models.py`, `migrations.py`, `rebalancer.py` (database ↔ optimiser), `services/`
-(`optimizer.py`, `prices.py`, `fx.py`, `portfolio.py`, `entry.py` for data entry, `money.py` for amount formatting),
+(`optimizer.py`, `prices.py`, `fx.py`, `portfolio.py`, `entry.py` for data entry, `money.py` for amount formatting,
+`db_guard.py` for the missing-database check),
 `templates/`, `static/` (`app.css`, `app.js`), `tests/`.
 
 ## Dependencies
