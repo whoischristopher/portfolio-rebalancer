@@ -416,6 +416,10 @@ def edit_holding(holding_id):
             set_security_price(sec, new_price)           # one price per security
         holding.price = sec.last_price or new_price
         holding.notes = request.form.get('notes')
+        try:
+            holding.broker_accounts = max(1, int(request.form.get('broker_accounts') or 1))
+        except ValueError:
+            holding.broker_accounts = 1
         book_value = request.form.get('book_value', '').strip()
         target = db.session.get(Account, holding.account_id)
         new_bv = float(book_value) if (book_value and not target.is_registered) else None
@@ -903,6 +907,7 @@ def add_security():
                 auto_update_price=request.form.get('auto_update_price') == 'on',
                 is_illiquid=request.form.get('is_illiquid') == 'on',
                 is_managed=request.form.get('is_managed') == 'on',
+                account_limit=_account_limit_from_form(),
             )
             db.session.add(sec)
             db.session.flush()
@@ -914,6 +919,16 @@ def add_security():
             flash(f'Security {ticker} added.', 'success')
             return redirect(url_for('securities'))
     return render_template('add_security.html', asset_classes=_p_asset_classes())
+
+
+def _account_limit_from_form():
+    """Per-account maximum allocation from the security form: a positive amount, or None
+    (blank / zero / not a number = no limit)."""
+    try:
+        v = float((request.form.get('account_limit') or '').replace(',', '').strip())
+    except ValueError:
+        return None
+    return v if v > 0 else None
 
 
 def _asset_class_from_form():
@@ -958,6 +973,7 @@ def edit_security(security_id):
         security.auto_update_price = request.form.get('auto_update_price') == 'on'
         security.is_illiquid = request.form.get('is_illiquid') == 'on'
         security.is_managed = request.form.get('is_managed') == 'on'
+        security.account_limit = _account_limit_from_form()
         if request.form.get('price'):
             set_security_price(security, float(request.form['price']))
         db.session.commit()
@@ -1694,7 +1710,7 @@ def _copy_setup(src, dst):
             portfolio_id=dst.id, ticker=sec.ticker, name=sec.name, asset_class_id=ac_map[sec.asset_class_id].id,
             currency=sec.currency, auto_update_price=sec.auto_update_price,
             is_illiquid=sec.is_illiquid, is_managed=sec.is_managed, last_price=sec.last_price,
-            migration_sl_link=sec.migration_sl_link)
+            account_limit=sec.account_limit, migration_sl_link=sec.migration_sl_link)
         db.session.add(sec_map[sec.id])
     db.session.flush()
     # Default replacements point at the copies, never across portfolios. Per-account
@@ -1817,6 +1833,8 @@ def api_get_holdings():
             'asset_class': h.security.asset_class.name, 
             'is_illiquid': h.security.is_illiquid,
             'is_managed': h.security.is_managed,
+            'account_limit': h.security.account_limit,
+            'broker_accounts': h.broker_account_count,
             'book_value_as_of': h.book_value_as_of.isoformat() if h.book_value_as_of else None,
         }
         for account in accounts

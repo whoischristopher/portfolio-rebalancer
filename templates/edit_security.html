@@ -46,6 +46,11 @@
             <small class="help">For an account the provider trades inside, held here as one security priced at $1 a unit. The superficial-loss check is skipped for it, and you'll be asked for the date of its book value, since the provider's tax-loss harvesting changes that without any trade recorded here.</small>
         </div>
 
+        <div class="form-group" style="max-width: 26rem; margin-bottom: 1.5rem;">
+            <label for="account_limit">Maximum per broker account (market value)</label>
+            <input type="number" step="0.01" min="0" id="account_limit" name="account_limit" value="{{ '%.2f'|format(security.account_limit) if security.account_limit else '' }}" placeholder="No limit">
+            <small class="help">For products the broker holds as accounts of their own with a maximum allocation each (e.g. private equity $220,000, private credit $440,000), in the security's currency. The plan never buys a holding past this × the number of broker accounts it's spread over (set on each holding). Leave blank for no limit.</small>
+        </div>
         <fieldset class="migration">
             <legend>Phase out (gradual switch to another security)</legend>
             <div class="form-group" style="max-width: 26rem;">

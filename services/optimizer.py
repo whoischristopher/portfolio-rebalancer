@@ -41,6 +41,9 @@ Hard constraints:
     securities sold at a loss in the last 30 days cannot be bought.
     Securities sharing an sl_group (a phased-out security and its replacements,
     when the user treats them as identical property) count as one security here.
+  * per-account maximum allocation (Problem.holding_limits): a buy never takes a holding
+    past its limit – e.g. a private equity fund the broker caps at $220k per account. A
+    holding already over it (grown past) is simply not added to; never trimmed for it.
   * a security being phased out in an account (replaced_in[account] set) is never
     bought there. A phase-out is a by-product of rebalancing: it's never sold just to
     switch – except a loss switch the user accepted (Problem.loss_switch): a taxable
@@ -108,6 +111,14 @@ class PositionIn:
 
 
 @dataclass
+class HoldingLimit:
+    """The broker's maximum allocation for one (account, security), by market value."""
+    room: float                       # base currency still allowed in (≥ 0)
+    limit: float                      # base currency: per-broker-account limit × broker_accounts
+    broker_accounts: int = 1          # broker accounts the holding is spread over
+
+
+@dataclass
 class Weights:
     drift_out: float = 1.0
     drift_in_pp: float = 1.0           # $-equivalent per percentage point inside the band (scale-free)
@@ -143,6 +154,8 @@ class Problem:
     # Accepted loss switches: (account_id, security_id) of phased-out taxable holdings at a
     # loss to sell in full now and replace (see loss_switch_candidates()).
     loss_switch: set = field(default_factory=set)
+    # (account_id, security_id) -> HoldingLimit. Missing = no limit.
+    holding_limits: dict = field(default_factory=dict)
     prefer_loss_sales: bool = True            # stage 3: sell taxable losers rather than registered holdings
     recent_buys: set[int] = field(default_factory=set)        # sec ids bought ≤30d ago (any account)
     recent_loss_sells: set[int] = field(default_factory=set)  # sec ids sold at a loss ≤30d ago (taxable)
@@ -328,6 +341,11 @@ def solve(p: Problem) -> Result:
             notes.append(f"{s.ticker} in {a.name}: sale at a loss blocked – bought within the last 30 days.")
 
         max_buy = capacity[a_id] / s.price if can_buy else 0.0
+        lim = p.holding_limits.get((a_id, s_id))
+        if lim is not None:
+            max_buy = min(max_buy, max(lim.room, 0.0) / s.price)
+            if max_buy < 1e-6:
+                max_buy = 0.0
         sell_cost = (W.idle_cash + W.turnover) * s.price + (W.gain * max(gain_ps, 0.0) if a.taxable else 0.0)
         if phasing_out:
             sell_cost -= W.migrate * s.price
@@ -521,6 +539,9 @@ def solve(p: Problem) -> Result:
                 s = sec[t.security_id]
                 k = s.asset_class_id
                 room = min(cash_left[a.id], target_val[k] + band - after[k])
+                lim = p.holding_limits.get((a.id, s.id))
+                if lim is not None:
+                    room = min(room, lim.room - t.quantity * s.price)
                 extra = math.floor(room / s.price * 1e4) / 1e4
                 if extra <= 0:
                     continue
@@ -545,6 +566,7 @@ def solve(p: Problem) -> Result:
                              "(planned at spot rate).")
 
     notes += _migration_notes(p, acc, sec, held, trades, switched)
+    notes += _limit_notes(p, acc, sec, pairs, trades, after, target_val, band)
     loss_sells = [t for t in trades if t.action == "SELL" and (t.realized_gain or 0) < -0.5]
     if loss_sells:
         what = ", ".join(sorted({f"{sec[t.security_id].ticker} in {acc[t.account_id].name}" for t in loss_sells}))
@@ -571,6 +593,65 @@ def solve(p: Problem) -> Result:
         taxable_sells=len(sells_tax), cash_left=cash_left, notes=_dedupe(notes),
         objective=float(res.fun) - _GAP_ANCHOR,
     )
+
+
+def _limit_notes(p, acc, sec, pairs, trades, after, target_val, band) -> list[str]:
+    """Plan notes for per-account maximum allocations: buys that fill a holding, buys into a
+    holding spread over several broker accounts, and asset classes left short because every
+    account that may hold a limited security is full."""
+    if not p.holding_limits:
+        return []
+    notes: list[str] = []
+    bought: dict[tuple[int, int], float] = {}
+    for t in trades:
+        if t.action == "BUY":
+            key = (t.account_id, t.security_id)
+            bought[key] = bought.get(key, 0.0) + t.amount_base
+
+    def full(key):
+        lim = p.holding_limits[key]
+        per_acct = lim.limit / max(lim.broker_accounts, 1)
+        return lim.room - bought.get(key, 0.0) < max(sec[key[1]].price, 0.005 * per_acct)
+
+    def money(v):
+        return fmt_money(v, None, p.base_currency, 0)
+
+    filled, split = [], []
+    for key, amt in sorted(bought.items()):
+        lim = p.holding_limits.get(key)
+        if lim is None:
+            continue
+        what = f"{sec[key[1]].ticker} in {acc[key[0]].name}"
+        if full(key):
+            filled.append(what)
+        if lim.broker_accounts > 1:
+            per_acct = lim.limit / lim.broker_accounts
+            split.append(f"{what} ({lim.broker_accounts} broker accounts, {money(per_acct)} limit each)")
+    if filled:
+        notes.append("These buys bring a holding up to its per-account limit: " + ", ".join(filled) +
+                     ". Later plans won't add to them unless you open another broker account for it.")
+    if split:
+        notes.append("Spread over several broker accounts: " + "; ".join(split) +
+                     " – put each buy in a broker account that still has room under its limit.")
+
+    # Classes still short where every buyable holding of a limited security is full.
+    limited_by_class: dict[int, list] = {}
+    for i in pairs:
+        key = (i["acct"].id, i["sec"].id)
+        if key in p.holding_limits and p.buy_levels.get(key) is not None \
+                and i["acct"].id not in i["sec"].replaced_in:
+            limited_by_class.setdefault(i["sec"].asset_class_id, []).append(key)
+    for k, keys in sorted(limited_by_class.items()):
+        short = target_val[k] - after[k]
+        if short <= band / 2 or not all(full(key) for key in keys):
+            continue
+        tickers = sorted({sec[s_id].ticker for _, s_id in keys})
+        where = ", ".join(sorted({acc[a_id].name for a_id, _ in keys}))
+        notes.append(f"{p.class_names.get(k, k)} is still {money(short)} below target, but "
+                     f"{'/'.join(tickers)} is at its per-account limit everywhere it can be bought ({where}). "
+                     "To add more, open another broker account for it under one of those accounts and raise "
+                     "the holding's broker-account count – or add another security to this asset class.")
+    return notes
 
 
 def _prefer_losses(p, W, V, pairs, cls_vars, loss_pairs, tickets, rows, lo, hi, costs, x, total, run):
