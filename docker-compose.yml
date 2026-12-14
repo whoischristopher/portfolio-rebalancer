@@ -12,6 +12,7 @@ services:
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
       - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET}
       - DATABASE_URL=sqlite:////app/data/portfolio.db  # 4 slashes = absolute path
+      - ALLOW_NEW_DATABASE=${ALLOW_NEW_DATABASE:-}   # first install only, see README
     volumes:
       - .:/app 
       - ./data:/app/data

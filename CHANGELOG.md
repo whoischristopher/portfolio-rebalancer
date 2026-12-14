@@ -17,6 +17,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   count). Holdings shows the room left or an *at limit* badge; the limit is copied with a portfolio and included
   in the holdings export. New columns `securities.account_limit` and `holdings.broker_accounts` are added on
   startup.
+> **Upgrading:** nothing to do for an existing install. A **new** install must start once with
+> `ALLOW_NEW_DATABASE=1` (see README, Installation).
+
+### Added
+- **Production refuses to start without its database file.** With `FLASK_ENV=production`, a missing
+  `portfolio.db` now stops the app with a message naming the path, what's in the data folder and how to check the
+  container's mounts – instead of creating an empty database, which made a mis-mounted data volume (e.g. a Portainer
+  stack resolving `./data` against its own folder) look like a new account with all data gone.
+  `ALLOW_NEW_DATABASE=1` creates the database on a first install. Development and tests are unaffected.
+
+### Documentation
+- README: first-start step with `ALLOW_NEW_DATABASE`, the missing-database check, and **Running as a Portainer stack**
+  (absolute volume paths, no source mount, an image built from the clone under its own tag rather than `build:` –
+  which builds Portainer's possibly stale copy – and environment variables in the stack).
 
 ### Changed
 - **Phase-outs happen only as a by-product of rebalancing.** *Switch registered accounts now* is removed (its column
