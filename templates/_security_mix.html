@@ -1,10 +1,10 @@
 {# Hybrid split + "New money" – shared by Add and Edit security. `sec` is the security or none. #}
 {% set rows = sec.allocations if sec else [] %}
-<details class="mix" {% if rows %}open{% endif %}>
+<details class="mix" data-mix {% if rows %}open{% endif %}>
     <summary>Covers several asset classes (hybrid fund)</summary>
     <p class="help">For one product that holds a mix, e.g. a private market fund that is 40% private equity, 35% private
-        infrastructure and 25% private credit. Every dollar in it counts toward each class by its share, and this replaces the
-        asset class above. Shares must total 100%. Leave empty for a normal security.</p>
+        infrastructure and 25% private credit. Every dollar in it counts toward each class by its share, so the
+        single asset class above isn't needed. Shares must total 100%. Leave empty for a normal security.</p>
     <table class="mix-table">
         <thead><tr><th>Asset class</th><th>Share (%)</th></tr></thead>
         <tbody>

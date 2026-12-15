@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- Add/Edit security no longer insists on a single asset class when a split across several is entered. The field is
+  switched off while there's a split, and still required for a normal security.
+
 ### Added
 - **Price check before rebalancing.** Generating a plan now stops when something you hold has a price nothing has
   updated for more than 3 days (Settings, *Check typed prices older than*; 0 = off) and lists it for you to update or

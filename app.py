@@ -908,7 +908,7 @@ def add_security():
         elif not ticker:
             flash('Ticker is required', 'error')
         elif not asset_class_id:
-            flash('Asset class is required', 'error')
+            flash('Choose an asset class, or enter a split across several.', 'error')
         elif _ticker_taken(P.id, ticker):
             flash(f'{ticker} is already in this portfolio.', 'error')
         else:

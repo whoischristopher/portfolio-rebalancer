@@ -24,7 +24,7 @@
         <div class="field-grid" style="grid-template-columns: 2fr 1fr 1fr; margin-top: 1rem;">
             <div class="form-group">
                 <label for="asset_class_name">Asset class</label>
-                <input type="text" name="asset_class_name" id="asset_class_name" list="ac-list" required placeholder="Pick or type a new one" autocomplete="off">
+                <input type="text" name="asset_class_name" id="asset_class_name" list="ac-list" data-single-class placeholder="Pick or type a new one" autocomplete="off">
                 <datalist id="ac-list">{% for ac in asset_classes %}<option value="{{ ac.name }}"></option>{% endfor %}</datalist>
             </div>
             <div class="form-group">

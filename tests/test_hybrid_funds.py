@@ -252,6 +252,27 @@ def test_bad_splits_are_refused(env, classes, pcts, msg):
         assert not AssetClass.query.filter_by(portfolio_id=ids["p"], name="Infra").count()
 
 
+def test_split_needs_no_single_asset_class(env):
+    """The browser must not insist on the single asset class either (no `required` in the
+    HTML – app.js adds it only while there's no split)."""
+    import re
+    app, db, c, ids = env
+    field = re.search(r'<input[^>]*name="asset_class_name"[^>]*>', c.get("/securities/add").get_data(as_text=True))
+    assert "required" not in field.group(0)
+    split = {"mix_class[]": ["Private Equity", "Private Credit"], "mix_pct[]": ["60", "40"]}
+    c.post("/securities/add", data={"ticker": "NOAC", "currency": "CAD", "price": "1", **split})
+    with app.app_context():
+        s = _sec(ids, "NOAC")
+        assert s.is_hybrid and s.asset_class.name == "Private Equity"
+        sid = s.id
+    c.post(f"/securities/{sid}/edit", data={"ticker": "NOAC", "currency": "CAD", **split, "mix_pct[]": ["30", "70"]})
+    with app.app_context():
+        assert _sec(ids, "NOAC").asset_class.name == "Private Credit"
+    page = c.post("/securities/add", data={"ticker": "NONE", "currency": "CAD", "mix_class[]": [""], "mix_pct[]": [""]},
+                  follow_redirects=True).get_data(as_text=True)
+    assert "Choose an asset class, or enter a split" in page       # a plain security still needs one
+
+
 def test_hybrid_cannot_join_a_phase_out(env):
     app, db, c, ids = env
     _add_pmf(c)
