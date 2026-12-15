@@ -51,6 +51,12 @@ Hard constraints:
   * no swaps inside an account: a plan never sells one security and buys a different
     one of the same asset class in the same account (that's churn, not rebalancing –
     e.g. closing a position to save the position cost). Accepted loss switches excepted.
+
+Hybrid securities (SecurityIn.mix): one product that holds several asset classes, e.g. a
+private market fund that is 40% private equity / 35% infrastructure / 25% private credit.
+Every $ bought, sold or held counts toward each class by its share, so the solver weighs
+what a purchase fixes in one class against what it overshoots in another. "Same asset
+class" rules above apply to any two securities that share a class.
 """
 from __future__ import annotations
 
@@ -96,6 +102,17 @@ class SecurityIn:
     # accounts it's never bought and is sold first when that's no worse for tax.
     replaced_in: dict = field(default_factory=dict)
     sl_group: int | None = None       # superficial-loss identity (None = itself)
+    # Hybrid product: asset_class_id -> share of its value (fractions adding up to 1).
+    # None = everything is in asset_class_id.
+    mix: dict | None = None
+
+    @property
+    def exposure(self) -> dict:
+        """asset_class_id -> fraction of this security's value in that class."""
+        return self.mix or {self.asset_class_id: 1.0}
+
+    def overlaps(self, other) -> bool:
+        return not self.exposure.keys().isdisjoint(other.exposure)
 
     @property
     def sl_key(self) -> int:
@@ -156,6 +173,12 @@ class Problem:
     loss_switch: set = field(default_factory=set)
     # (account_id, security_id) -> HoldingLimit. Missing = no limit.
     holding_limits: dict = field(default_factory=dict)
+    # Securities that take no new positions (product closed by the provider), for the notes
+    # only – buy_levels already leaves the accounts out.
+    closed_to_new: set = field(default_factory=set)
+    # Classes the user set no target for, in `targets` at 0% because a hybrid holds some of
+    # them: planned around like any 0% class, but no redemption is suggested for them.
+    no_target: set = field(default_factory=set)
     prefer_loss_sales: bool = True            # stage 3: sell taxable losers rather than registered holdings
     recent_buys: set[int] = field(default_factory=set)        # sec ids bought ≤30d ago (any account)
     recent_loss_sells: set[int] = field(default_factory=set)  # sec ids sold at a loss ≤30d ago (taxable)
@@ -239,11 +262,11 @@ def solve(p: Problem) -> Result:
     for (a_id, s_id), (q, _) in held.items():
         v = q * sec[s_id].price
         total += v
-        k = sec[s_id].asset_class_id
-        if k in cur_by_class:
-            cur_by_class[k] += v
-        else:
-            untargeted[k] = untargeted.get(k, 0.0) + v
+        for k, w in sec[s_id].exposure.items():
+            if k in cur_by_class:
+                cur_by_class[k] += v * w
+            else:
+                untargeted[k] = untargeted.get(k, 0.0) + v * w
     if total <= 0:
         raise ValueError("Portfolio value is zero; cannot rebalance.")
     tsum = sum(p.targets.values())
@@ -259,8 +282,10 @@ def solve(p: Problem) -> Result:
     # becomes what's locked in, and the other targets shrink proportionally.
     locked = {k: 0.0 for k in p.targets}
     for (a_id, s_id), (q, _) in held.items():
-        if not sec[s_id].sellable and sec[s_id].asset_class_id in locked:
-            locked[sec[s_id].asset_class_id] += q * sec[s_id].price
+        if not sec[s_id].sellable:
+            for k, w in sec[s_id].exposure.items():
+                if k in locked:
+                    locked[k] += q * sec[s_id].price * w
     eff = dict(p.targets)
     pinned: set = set()
     while True:
@@ -281,7 +306,7 @@ def solve(p: Problem) -> Result:
         over_pp = eff[k] - p.targets[k]
         notes.append(f"{name}: {eff[k]:.2f}% is in holdings that can't be sold (target {p.targets[k]:.2f}%) – "
                      f"the other targets were reduced proportionally to compensate.")
-        if over_pp > p.threshold_pp:
+        if over_pp > p.threshold_pp and k not in p.no_target:
             # Redeeming x also shrinks the total, so solve (L - x) = t·(T - x)  →  x = (L - t·T) / (1 - t)
             t = p.targets[k] / 100
             redemptions[k] = over_pp / 100 * total / (1 - t) if t < 1 else over_pp / 100 * total
@@ -310,7 +335,7 @@ def solve(p: Problem) -> Result:
     switched: set = set()                 # (account, security) loss switches applied
     for (a_id, s_id) in sorted(keys):
         a, s = acc[a_id], sec[s_id]
-        if s.asset_class_id not in p.targets or s.price <= 0:
+        if not any(k in p.targets for k in s.exposure) or s.price <= 0:
             continue
         q_held, bv = held.get((a_id, s_id), [0.0, 0.0])
         level = p.buy_levels.get((a_id, s_id))
@@ -416,8 +441,9 @@ def solve(p: Problem) -> Result:
     for k, cv in cls_vars.items():  # drift definition per asset class
         coefs = {cv["oo"]: -1, cv["uo"]: 1, **{v: -1 for v in cv["oi"]}, **{v: 1 for v in cv["ui"]}}
         for i in pairs:
-            if i["sec"].asset_class_id == k:
-                pr = i["sec"].price
+            w = i["sec"].exposure.get(k)
+            if w:
+                pr = i["sec"].price * w
                 coefs[i["b"]] = pr
                 coefs[i["s"]] = -pr
         rhs = target_val[k] - cur_by_class[k]
@@ -433,16 +459,17 @@ def solve(p: Problem) -> Result:
                 row({i["ys"]: 1, j["yb"]: 1}, -np.inf, 1)
 
     # no swaps inside an account (sell X, buy a different Y of the same asset class)
-    by_slot: dict[tuple[int, int], list] = {}
+    by_account: dict[int, list] = {}
     for i in pairs:
-        by_slot.setdefault((i["acct"].id, i["sec"].asset_class_id), []).append(i)
-    for (a_id, _), group in by_slot.items():
+        by_account.setdefault(i["acct"].id, []).append(i)
+    for a_id, group in by_account.items():
         for i in group:
             if V.ub[i["ys"]] <= 0:
                 continue
             allowed = i["sec"].replaced_in.get(a_id) if (a_id, i["sec"].id) in switched else None
             for j in group:
-                if j is not i and j["sec"].id != allowed and V.ub[j["yb"]] > 0:
+                if (j is not i and j["sec"].id != allowed and V.ub[j["yb"]] > 0
+                        and j["sec"].overlaps(i["sec"])):
                     row({i["ys"]: 1, j["yb"]: 1}, -np.inf, 1)
 
     # ---- solve ---------------------------------------------------------- #
@@ -508,6 +535,12 @@ def solve(p: Problem) -> Result:
     trades: list[Trade] = []
     cash_left = {a.id: a.cash for a in p.accounts}
     after = dict(cur_by_class)
+
+    def shift(security, amount):
+        for k, w in security.exposure.items():
+            if k in after:
+                after[k] += amount * w
+
     for i in pairs:
         s, a = i["sec"], i["acct"]
         nb = math.floor(x[i["b"]] + 1e-6) if round(x[i["yb"]]) == 1 else 0
@@ -521,11 +554,11 @@ def solve(p: Problem) -> Result:
             trades.append(Trade(a.id, s.id, "SELL", ns, s.price_native, s.currency, ns * s.price,
                                 realized_gain=gain))
             cash_left[a.id] += ns * s.price - p.trade_cost
-            after[s.asset_class_id] -= ns * s.price
+            shift(s, -ns * s.price)
         if nb > 0:
             trades.append(Trade(a.id, s.id, "BUY", nb, s.price_native, s.currency, nb * s.price))
             cash_left[a.id] -= nb * s.price + p.trade_cost
-            after[s.asset_class_id] += nb * s.price
+            shift(s, nb * s.price)
 
     # ---- fractional final buy: put leftover cash into this account's buys -- #
     # Goes to the buy whose asset class is furthest below target, never pushing a
@@ -533,12 +566,12 @@ def solve(p: Problem) -> Result:
     if p.fractional_final:
         for a in p.accounts:
             buys = [t for t in trades if t.account_id == a.id and t.action == "BUY"]
-            buys.sort(key=lambda t: after[sec[t.security_id].asset_class_id]
-                      - target_val[sec[t.security_id].asset_class_id])
+            buys.sort(key=lambda t: sum(w * (after[k] - target_val[k])
+                                        for k, w in sec[t.security_id].exposure.items() if k in after))
             for t in buys:
                 s = sec[t.security_id]
-                k = s.asset_class_id
-                room = min(cash_left[a.id], target_val[k] + band - after[k])
+                room = min([cash_left[a.id]] + [(target_val[k] + band - after[k]) / w
+                                                for k, w in s.exposure.items() if k in after and w > 0])
                 lim = p.holding_limits.get((a.id, s.id))
                 if lim is not None:
                     room = min(room, lim.room - t.quantity * s.price)
@@ -549,7 +582,7 @@ def solve(p: Problem) -> Result:
                 t.amount_base = t.quantity * s.price
                 t.is_final = True
                 cash_left[a.id] -= extra * s.price
-                after[k] += extra * s.price
+                shift(s, extra * s.price)
                 if cash_left[a.id] < 0.01:
                     break
 
@@ -567,6 +600,8 @@ def solve(p: Problem) -> Result:
 
     notes += _migration_notes(p, acc, sec, held, trades, switched)
     notes += _limit_notes(p, acc, sec, pairs, trades, after, target_val, band)
+    notes += _hybrid_notes(p, sec, trades)
+    notes += _closed_notes(p, sec, after, target_val, band)
     loss_sells = [t for t in trades if t.action == "SELL" and (t.realized_gain or 0) < -0.5]
     if loss_sells:
         what = ", ".join(sorted({f"{sec[t.security_id].ticker} in {acc[t.account_id].name}" for t in loss_sells}))
@@ -616,31 +651,37 @@ def _limit_notes(p, acc, sec, pairs, trades, after, target_val, band) -> list[st
     def money(v):
         return fmt_money(v, None, p.base_currency, 0)
 
-    filled, split = [], []
+    filled, filled_closed, split = [], [], []
     for key, amt in sorted(bought.items()):
         lim = p.holding_limits.get(key)
         if lim is None:
             continue
         what = f"{sec[key[1]].ticker} in {acc[key[0]].name}"
         if full(key):
-            filled.append(what)
+            (filled_closed if key[1] in p.closed_to_new else filled).append(what)
         if lim.broker_accounts > 1:
             per_acct = lim.limit / lim.broker_accounts
             split.append(f"{what} ({lim.broker_accounts} broker accounts, {money(per_acct)} limit each)")
     if filled:
         notes.append("These buys bring a holding up to its per-account limit: " + ", ".join(filled) +
                      ". Later plans won't add to them unless you open another broker account for it.")
+    if filled_closed:
+        notes.append("These buys bring a holding up to its per-account limit: " + ", ".join(filled_closed) +
+                     ". The product takes no new positions, so later plans can't add to them.")
     if split:
         notes.append("Spread over several broker accounts: " + "; ".join(split) +
                      " – put each buy in a broker account that still has room under its limit.")
 
     # Classes still short where every buyable holding of a limited security is full.
+    # (closed_to_new securities get their own note, see _closed_notes.)
     limited_by_class: dict[int, list] = {}
     for i in pairs:
         key = (i["acct"].id, i["sec"].id)
         if key in p.holding_limits and p.buy_levels.get(key) is not None \
-                and i["acct"].id not in i["sec"].replaced_in:
-            limited_by_class.setdefault(i["sec"].asset_class_id, []).append(key)
+                and i["acct"].id not in i["sec"].replaced_in and i["sec"].id not in p.closed_to_new:
+            for k in i["sec"].exposure:
+                if k in after:
+                    limited_by_class.setdefault(k, []).append(key)
     for k, keys in sorted(limited_by_class.items()):
         short = target_val[k] - after[k]
         if short <= band / 2 or not all(full(key) for key in keys):
@@ -651,6 +692,45 @@ def _limit_notes(p, acc, sec, pairs, trades, after, target_val, band) -> list[st
                      f"{'/'.join(tickers)} is at its per-account limit everywhere it can be bought ({where}). "
                      "To add more, open another broker account for it under one of those accounts and raise "
                      "the holding's broker-account count – or add another security to this asset class.")
+    return notes
+
+
+def _hybrid_notes(p, sec, trades) -> list[str]:
+    """What each hybrid buy adds to its asset classes – the split isn't visible in the trade."""
+    bought: dict[int, float] = {}
+    for t in trades:
+        if t.action == "BUY" and sec[t.security_id].mix:
+            bought[t.security_id] = bought.get(t.security_id, 0.0) + t.amount_base
+    return [f"{sec[s_id].ticker} covers several asset classes; buying {fmt_money(amt, None, p.base_currency, 0)} adds "
+            + ", ".join(f"{fmt_money(amt * w, None, p.base_currency, 0)} to {p.class_names.get(k, k)}"
+                        for k, w in sorted(sec[s_id].mix.items(), key=lambda kw: -kw[1])) + "."
+            for s_id, amt in sorted(bought.items())]
+
+
+def _closed_notes(p, sec, after, target_val, band) -> list[str]:
+    """Asset classes left outside the band, with a security that takes no new positions:
+    say what's still open and why the plan stopped there."""
+    notes = []
+    for k in p.targets:
+        short = target_val[k] - after[k]
+        closed = sorted(sec[s].ticker for s in p.closed_to_new if s in sec and k in sec[s].exposure)
+        if not closed or short <= band + 1:
+            continue
+        open_ids = {s_id for (_, s_id) in p.buy_levels if s_id in sec and s_id not in p.closed_to_new
+                    and k in sec[s_id].exposure}
+        pure = sorted(sec[s].ticker for s in open_ids if not sec[s].mix)
+        hybrid = sorted(sec[s].ticker for s in open_ids if sec[s].mix)
+        line = (f"{p.class_names.get(k, k)} is still {fmt_money(short, None, p.base_currency, 0)} below target. "
+                f"{'/'.join(closed)} {'are' if len(closed) > 1 else 'is'} closed to new positions")
+        if pure:
+            line += f"; {'/'.join(pure)} can still be bought where there's cash and room."
+        elif hybrid:
+            line += (f", and {'/'.join(hybrid)} also adds to other asset classes: buying more of it needs cash in an "
+                     "account that may hold it, and stops when it would push those further off target than it helps "
+                     "here. If this persists, adjust the targets of the classes it covers to match its mix.")
+        else:
+            line += " and nothing else in this asset class can be bought – add another security, or lower the target."
+        notes.append(line)
     return notes
 
 
@@ -673,9 +753,10 @@ def _prefer_losses(p, W, V, pairs, cls_vars, loss_pairs, tickets, rows, lo, hi, 
     for k in cls_vars:
         coefs = {}
         for i in pairs:
-            if i["sec"].asset_class_id == k:
-                coefs[i["b"]] = i["sec"].price
-                coefs[i["s"]] = -i["sec"].price
+            w = i["sec"].exposure.get(k)
+            if w:
+                coefs[i["b"]] = i["sec"].price * w
+                coefs[i["s"]] = -i["sec"].price * w
         if coefs:
             net = sum(x[v] * c for v, c in coefs.items())
             rows3.append(coefs); lo3.append(net - tol); hi3.append(net + tol)
@@ -683,7 +764,7 @@ def _prefer_losses(p, W, V, pairs, cls_vars, loss_pairs, tickets, rows, lo, hi, 
         if x[i["s"]] > 1e-6:
             continue
         for j in pairs:
-            if (j["sec"].asset_class_id == i["sec"].asset_class_id and j["sec"].sl_key != i["sec"].sl_key
+            if (j["sec"].overlaps(i["sec"]) and j["sec"].sl_key != i["sec"].sl_key
                     and V.ub[j["yb"]] > 0):
                 rows3.append({i["ys"]: 1, j["yb"]: 1}); lo3.append(-np.inf); hi3.append(1)
     costs3 = list(costs)
@@ -701,6 +782,7 @@ def _buy_candidates(p: Problem, acc, sec, held) -> set:
     """Buy candidates: anything already held in that account, plus – per account and
     asset class – the single best NEW security (lowest priority level, then the one
     most held elsewhere in the portfolio, then cheapest price for fine granularity).
+    A hybrid (several asset classes) is always offered, next to each class's own pick.
     Offering every eligible ticker as a new position adds nothing but solver symmetry."""
     held_elsewhere: dict[int, float] = {}
     for (a_id, s_id), (q, _) in held.items():
@@ -717,6 +799,9 @@ def _buy_candidates(p: Problem, acc, sec, held) -> set:
         if s_id in p.recent_loss_sells and not sec[s_id].managed and (a_id, s_id) not in held:
             continue
         if (a_id, s_id) in held:
+            out.add((a_id, s_id))
+            continue
+        if sec[s_id].mix:       # a hybrid isn't a like-for-like alternative to any one class's pick
             out.add((a_id, s_id))
             continue
         key = (a_id, sec[s_id].asset_class_id)

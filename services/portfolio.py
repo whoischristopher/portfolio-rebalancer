@@ -32,7 +32,8 @@ def calculate_portfolio_allocation(portfolio, exchange_rates: dict):
             if holding.asset_class_id is None:
                 continue
             value = holding.market_value_in_base_currency(exchange_rates)
-            allocation[holding.asset_class_id] += value
+            for class_id, weight in holding.security.class_weights.items():   # hybrids are split
+                allocation[class_id] += value * weight
             total_value += value
 
     allocation_pct = {

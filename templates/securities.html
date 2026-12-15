@@ -27,9 +27,12 @@
             {% for s in securities %}
             <tr>
                 <td><strong>{{ s.ticker }}</strong>{% if s.is_illiquid %} <span class="badge badge-illiquid" title="Can't be sold on demand – the rebalancer never sells it">illiquid</span>{% endif %}
+                    {% if s.is_hybrid %}<span class="badge badge-accent" title="Covers several asset classes">hybrid</span>{% endif %}
+                    {% if s.buy_status == 'existing' %}<span class="badge badge-warn" title="Only bought in accounts that already hold it">top-up only</span>
+                    {% elif s.buy_status == 'closed' %}<span class="badge badge-warn" title="Never bought">closed</span>{% endif %}
                     {% if s.is_phasing_out %}<span class="badge badge-warn" title="Being phased out: never bought, sold first when that's no worse for tax">phasing out → {{ (phase_targets.get(s.id) or ['nothing yet'])|join(', ') }}</span>{% endif %}</td>
                 <td>{{ s.name }}</td>
-                <td>{{ s.asset_class.name if s.asset_class else '-' }}</td>
+                <td>{{ s.asset_class_label }}</td>
                 <td>{{ s.currency }}</td>
                 <td class="text-right">{% if s.last_price %}{{ s.last_price|money(s.currency) }}{% else %}<span style="color:var(--warn)">none</span>{% endif %}</td>
                 <td style="font-size: 0.85rem;">

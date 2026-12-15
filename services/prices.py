@@ -221,14 +221,25 @@ def same_security_elsewhere(security):
     return [s for s in others if normalize_ticker(s.ticker) == key]
 
 
+def reuse_price_elsewhere(security):
+    """Price a new security from the same listing in the owner's other portfolios, if one
+    has a price – with that price's age, so an old typed price still gets asked about."""
+    other = next((o for o in same_security_elsewhere(security) if o.last_price), None)
+    if other is not None:
+        security.last_price = other.last_price
+        security.price_updated_at = other.price_updated_at
+
+
 def set_security_price(security, price: float, propagate: bool = True):
-    """Single place to change a price: updates the security and every holding of it –
-    and, with propagate, the same ticker in the owner's other portfolios."""
+    """Single place to change (or confirm) a price: updates the security, the date its price
+    is from, and every holding of it – and, with propagate, the same ticker in the owner's
+    other portfolios."""
     from datetime import datetime
     from models import Holding
     targets = [security] + (same_security_elsewhere(security) if propagate else [])
     for sec in targets:
         sec.last_price = float(price)
+        sec.price_updated_at = datetime.utcnow()
         Holding.query.filter_by(security_id=sec.id).update(
             {"price": float(price), "updated_at": datetime.utcnow()}, synchronize_session="fetch")
 

@@ -7,6 +7,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Price check before rebalancing.** Generating a plan now stops when something you hold has a price nothing has
+  updated for more than 3 days (Settings, *Check typed prices older than*; 0 = off) and lists it for you to update or
+  confirm: private funds, direct indexing, and sheet-priced securities the sheet has stopped pricing. Securities held
+  at $1 a unit are entered as each position's total value (book value unchanged), others as a unit price. *Plan with
+  the old figures* goes ahead anyway and says so in the plan notes. Re-planning after a recorded trade never stops.
+  Dashboard and Holdings show how many are due.
+- **Hybrid securities.** Add/Edit security, *Covers several asset classes*: split one product by percentage, e.g. a
+  private market fund that is 40% private equity, 35% private infrastructure, 25% private credit. Allocation, drift,
+  buys, effective targets and redemption suggestions all count each share toward its class; the plan notes show what a
+  buy adds to each. A share whose class has no target counts as a 0% target, with a warning. Hybrids can't be part
+  of a phase-out (not like for like).
+- **Products closed to new positions.** Add/Edit security, *New money*: *Top up existing positions only* (never
+  bought in an account that doesn't already hold it) or *Closed*. Plan notes no longer suggest opening another broker
+  account for such a product, and explain why a class stays below target.
+
+> **Upgrading:** new columns and a `security_allocations` table are added on startup. The age of prices typed before
+> this version isn't known, so the first plan asks you to check all of them once.
+
+### Added
 - **Maximum allocation per broker account.** For products the broker holds as accounts of their own with a cap on
   each (e.g. private equity $220,000, private credit $440,000, by market value): Add/Edit security has *Maximum per
   broker account*, and Edit holding has *Broker accounts holding it* (e.g. 2 when a second TFSA PE account was opened

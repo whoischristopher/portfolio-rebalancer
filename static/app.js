@@ -237,7 +237,18 @@
     if (note) { note.className = 'small muted'; note.textContent = 'updating…'; }
     try {
       const r = await (await fetch('/api/prices/refresh-if-stale', { method: 'POST', credentials: 'same-origin' })).json();
-      if (r.refreshed) { if (note) note.textContent = 'updated – reloading'; window.location.reload(); return; }
+      if (r.refreshed) {
+        // Don't wipe figures being typed into the price check on the Rebalance page.
+        const review = document.querySelector('[data-price-review]');
+        if (review && [...review.querySelectorAll('input:not([type=hidden])')]
+          .some((i) => i.value !== i.defaultValue || i === document.activeElement)) {
+          if (note) note.textContent = 'updated';
+          return;
+        }
+        if (note) note.textContent = 'updated – reloading';
+        window.location.reload();
+        return;
+      }
       if (note) {
         note.className = 'small negative';
         note.textContent = r.error ? 'couldn\u2019t update' : '';
