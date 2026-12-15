@@ -154,6 +154,25 @@
     if (e.target.matches('.f-ticker')) checkTicker(e.target.closest('.entry-row'));
   });
 
+  /* ---------- Add/Edit security: one asset class, or a split – never both ---------- */
+  const single = document.querySelector('[data-single-class]');
+  const mix = document.querySelector('[data-mix]');
+  if (single && mix) {
+    let typed = single.value;
+    const hint = single.placeholder;
+    const syncMix = () => {
+      const split = [...mix.querySelectorAll('input')].some((i) => i.value.trim());
+      if (split && !single.disabled) typed = single.value;
+      if (split !== single.disabled) single.value = split ? '' : typed;
+      single.disabled = split;
+      single.required = !split;
+      single.placeholder = split ? 'Set by the split below' : hint;
+    };
+    mix.addEventListener('input', syncMix);
+    mix.addEventListener('change', syncMix);
+    syncMix();
+  }
+
   /* ---------- Edit security: phase-out options only matter with a replacement ---------- */
   const migSels = document.querySelectorAll('[data-migration-select]');
   if (migSels.length) {
