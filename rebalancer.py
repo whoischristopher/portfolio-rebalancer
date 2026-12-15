@@ -24,7 +24,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import and_, or_
 
 from extensions import db
-from models import (Account, Holding, PendingRedemption, RebalanceTransaction,
+from models import (BUY_CLOSED, BUY_EXISTING, Account, AssetClass, Holding, PendingRedemption, RebalanceTransaction,
                     Security, SecurityPreference, Target)
 from services.fx import convert_to_base, get_exchange_rates
 from dataclasses import replace
@@ -49,6 +49,8 @@ def _buy_levels(portfolio, accounts, securities) -> dict:
     restricted_to_accounts         → level 0 in allowed accounts, forbidden elsewhere
     prioritized_accounts           → priority_1/2/3 → level 0/1/2, unlisted accounts → 3
                                      (a soft preference, never a hard exclusion)
+    On top of that, Security.buy_status: 'existing' → only accounts already holding it,
+    'closed' → none.
     """
     prefs = {p.security_id: p for p in SecurityPreference.query.filter_by(portfolio_id=portfolio.id).all()}
     levels = {}
@@ -56,7 +58,13 @@ def _buy_levels(portfolio, accounts, securities) -> dict:
         pref = prefs.get(sec.id)
         rtype = pref.restriction_type if pref else "unrestricted"
         cfg = (pref.account_config or {}) if pref else {}
+        if sec.buy_status == BUY_CLOSED:
+            continue
+        held_by = ({h.account_id for h in sec.holdings if h.quantity > 1e-9}
+                   if sec.buy_status == BUY_EXISTING else None)
         for acc in accounts:
+            if held_by is not None and acc.id not in held_by:
+                continue
             if rtype == "restricted_to_accounts":
                 if acc.id in cfg.get("allowed", []):
                     levels[(acc.id, sec.id)] = 0
@@ -84,8 +92,8 @@ def build_problem(portfolio, exchange_rates, allow_taxable_sells: bool) -> tuple
 
     sec_in, securities = [], []
     unpriced = []
-    candidates = Security.query.filter(Security.portfolio_id == portfolio.id,
-                                       Security.asset_class_id.in_(class_ids)).all() if class_ids else []
+    candidates = [s for s in Security.query.filter_by(portfolio_id=portfolio.id).all()
+                  if class_ids & s.class_weights.keys()]
     for sec in candidates:
         native = sec.last_price or holding_price.get(sec.id)
         if not native or native <= 0:
@@ -98,7 +106,17 @@ def build_problem(portfolio, exchange_rates, allow_taxable_sells: bool) -> tuple
             price_native=native, currency=sec.currency,
             sellable=not bool(getattr(sec, "is_illiquid", False)),
             managed=bool(getattr(sec, "is_managed", False)),
+            mix=sec.class_weights if sec.is_hybrid else None,
         ))
+    # Slices of a hybrid in a class without a target count as a 0% target: they can't be
+    # ignored, since every $ put into the hybrid adds to them.
+    no_target = {k for s in sec_in for k in s.exposure} - class_ids
+    class_names = {t.asset_class_id: t.asset_class.name for t in targets}
+    for k in sorted(no_target):
+        class_names[k] = db.session.get(AssetClass, k).name
+        parts = ", ".join(f"{s.exposure[k] * 100:g}% of {s.ticker}" for s in sec_in if k in s.exposure)
+        notes.append(f"{class_names[k]} ({parts}) has no target, so it counts as 0% and holds back buying. Give it "
+                     "a target, or count that slice under another asset class (Edit security).")
     if unpriced:
         notes.append("No price for " + ", ".join(sorted(unpriced)) +
                      " (not held and not in your price sheet) – they can't be bought this time.")
@@ -142,8 +160,10 @@ def build_problem(portfolio, exchange_rates, allow_taxable_sells: bool) -> tuple
 
     problem = Problem(
         accounts=acc_in, securities=sec_in, positions=pos_in,
-        targets={t.asset_class_id: t.target_percentage for t in targets},
-        class_names={t.asset_class_id: t.asset_class.name for t in targets},
+        targets={**{k: 0.0 for k in no_target}, **{t.asset_class_id: t.target_percentage for t in targets}},
+        class_names=class_names,
+        no_target=no_target,
+        closed_to_new={s.id for s in securities if s.buy_status in (BUY_EXISTING, BUY_CLOSED)},
         buy_levels=levels,
         threshold_pp=portfolio.balanced_threshold if portfolio.balanced_threshold is not None else 0.5,
         trade_cost=portfolio.trade_cost or 0.0,
@@ -231,13 +251,16 @@ def replacement_map(portfolio, security, accounts, securities, levels=None, pref
                 problem = f"{new.ticker} isn't in the same asset class"
             elif priced_ids is not None and new.id not in priced_ids:
                 problem = f"{new.ticker} has no price"
+            elif new.is_hybrid:
+                problem = f"{new.ticker} covers several asset classes"
             elif (acc.id, new.id) not in levels:
-                problem = f"{new.ticker} isn't allowed there (Securities → restrictions)"
+                problem = (f"{new.ticker} is closed to new positions" if new.buy_status in (BUY_EXISTING, BUY_CLOSED)
+                           else f"{new.ticker} isn't allowed there (Securities → restrictions)")
             out[acc.id] = (new, problem)
         elif auto_only or security.phase_out_auto:
             cands = [s for s in securities
                      if s.id != security.id and s.asset_class_id == security.asset_class_id
-                     and not s.is_phasing_out and (acc.id, s.id) in levels
+                     and not s.is_phasing_out and not s.is_hybrid and (acc.id, s.id) in levels
                      and (priced_ids is None or s.id in priced_ids)]
             if not cands:
                 out[acc.id] = (None, f"no other {klass} security can be bought there")
@@ -415,40 +438,65 @@ def _to_transactions(portfolio, result) -> list:
 
 def redemption_options(portfolio, result, problem, exchange_rates) -> list:
     """Turn per-class redemption amounts into concrete holdings to redeem from.
-    Registered accounts first (no tax on redemption), then the taxable lots with the
-    smallest gain per dollar; within that, larger holdings first."""
+    Registered accounts first (no tax on redemption), then single-class holdings before
+    hybrids (which would shrink other classes too), then the taxable lots with the smallest
+    gain per dollar; within that, larger holdings first.
+
+    result.redemptions[k] is what to redeem from holdings entirely in class k. A hybrid only
+    w in k lowers k's share by less per $ – (w - t)/(1 - t) as much, t being the target –
+    so more of it is needed, and not at all when w ≤ t. Units already suggested for one
+    class are counted toward the next."""
     base = portfolio.base_currency or "CAD"
     pending = {}
     for r in PendingRedemption.query.filter_by(portfolio_id=portfolio.id, status="pending").all():
         pending[(r.account_id, r.security_id)] = pending.get((r.account_id, r.security_id), 0.0) + r.quantity
     out = []
+    taken: dict[tuple[int, int], float] = {}                    # units suggested so far
     for k, amount in result.redemptions.items():
-        holdings = []
+        t = problem.targets[k] / 100
+
+        def effect(sec):
+            """How far $1 redeemed from it goes toward *amount*."""
+            return 1.0 if t >= 1 else (sec.class_weights.get(k, 0.0) - t) / (1 - t)
+
+        holdings, left = [], amount
         for acc in Account.query.filter_by(portfolio_id=portfolio.id).all():
             for h in acc.holdings:
                 sec = h.security
-                if sec.asset_class_id != k or not sec.is_illiquid:
+                if not sec.class_weights.get(k) or not sec.is_illiquid:
                     continue
-                avail = h.quantity - pending.get((acc.id, sec.id), 0.0)
                 price = sec.last_price or h.price
-                if avail <= 1e-9 or not price:
+                already = taken.get((acc.id, sec.id), 0.0)
+                avail = h.quantity - pending.get((acc.id, sec.id), 0.0) - already
+                if not price:
                     continue
                 price_b = convert_to_base(price, sec.currency, base, exchange_rates)
+                left -= already * price_b * effect(sec)
+                if avail <= 1e-9 or effect(sec) <= 1e-6:
+                    continue
                 gain_frac = 0.0
                 if not acc.is_registered:
                     gain_frac = 1.0 if h.book_value is None else max(0.0, 1 - h.book_value / (h.quantity * price))
                 holdings.append(dict(account_id=acc.id, account=acc.name, security_id=sec.id, ticker=sec.ticker,
                                      available=round(avail, 4), price=price, currency=sec.currency,
-                                     price_base=price_b, registered=bool(acc.is_registered), gain_frac=gain_frac))
-        holdings.sort(key=lambda o: (not o["registered"], o["gain_frac"], -o["available"] * o["price_base"]))
-        left = amount
+                                     price_base=price_b, registered=bool(acc.is_registered), gain_frac=gain_frac,
+                                     hybrid=sec.is_hybrid, effect=effect(sec)))
+        holdings.sort(key=lambda o: (not o["registered"], o["hybrid"], o["gain_frac"],
+                                     -o["available"] * o["price_base"]))
+        total = 0.0
         for o in holdings:
-            units = min(o["available"], left / o["price_base"]) if left > 1 else 0.0
+            units = min(o["available"], left / (o["price_base"] * o["effect"])) if left > 1 else 0.0
             o["suggested_units"] = round(units, 4)
             o["suggested_value"] = round(units * o["price"], 2)
-            left -= units * o["price_base"]
-        out.append({"asset_class": problem.class_names[k], "amount": round(amount, 2),
-                    "holdings": [o for o in holdings if o["suggested_units"] > 0]})
+            left -= units * o["price_base"] * o["effect"]
+            total += units * o["price_base"]
+            key = (o["account_id"], o["security_id"])
+            taken[key] = taken.get(key, 0.0) + units
+        picked = [o for o in holdings if o["suggested_units"] > 0]
+        if picked or left > 1:                                  # else: covered by units suggested above
+            out.append({"asset_class": problem.class_names[k],
+                        "amount": round(total if any(o["hybrid"] for o in picked) else amount, 2),
+                        "holdings": picked})
     return out
 
 

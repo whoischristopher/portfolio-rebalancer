@@ -31,6 +31,7 @@ app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 db.init_app(app)
 
 from models import User, Portfolio, Account, Holding, Security, SecurityPreference, BOOK_VALUE_STALE_DAYS
+from models import BUY_OPEN, BUY_STATUSES, SecurityAllocation
 from models import Target, AssetClass, ExchangeRate, RebalanceTransaction, PendingRedemption
 import migrations
 from auth import auth_bp, init_oauth
@@ -39,7 +40,7 @@ from services.portfolio import calculate_portfolio_allocation
 from services.prices import (
     PriceSheetError, fetch_prices_from_user_sheet, match_prices_across_portfolios, set_security_price,
     sheet_coverage, sheet_name_for, sheet_rows_for,
-    same_security_elsewhere,
+    reuse_price_elsewhere,
 )
 from rebalancer import generate_plan
 from services.db_guard import check_database_present
@@ -49,6 +50,7 @@ from services.entry import (
     parse_holding_rows, registered_flag, resolve_security, save_holding_rows, find_security, suggest_currency,
     upsert_holding,
 )
+from services.price_review import apply_review, describe, due_items, max_age_days
 from services.fx import BocRateError, boc_rate, convert_to_base
 
 for handler in logging.root.handlers[:]:
@@ -154,6 +156,8 @@ def _inject_portfolios():
                 'stale': prices_stale(current_user),
                 'minutes': current_user.price_refresh_minutes if current_user.price_refresh_minutes is not None else 15,
                 'gaps': price_sheet_gaps(current_user) if request.endpoint in _SHEET_GAP_PAGES else None,
+                # Typed prices/values to check; the Rebalance page has the form itself.
+                'review_due': len(due_items(current_portfolio())) if request.endpoint in ('dashboard', 'holdings') else 0,
             }}
 
 
@@ -410,7 +414,10 @@ def edit_holding(holding_id):
     holding = _get(Holding, holding_id)
     if request.method == 'POST':
         holding.account_id = _get(Account, request.form.get('account_id')).id
-        holding.quantity = float(request.form.get('quantity', 0))
+        quantity = float(request.form.get('quantity', 0))
+        if quantity != holding.quantity:
+            holding.valued_at = datetime.utcnow()
+        holding.quantity = quantity
         sec = _get(Security, request.form.get('security_id'))
         holding.security_id = sec.id
         new_price = float(request.form.get('price') or 0)
@@ -741,7 +748,8 @@ def setup_targets():
     _, alloc_pct, total_value = calculate_portfolio_allocation(P, fx)
     targets = {t.asset_class_id: t.target_percentage for t in Target.query.filter_by(portfolio_id=P.id).all()}
     rows = [{'ac': ac, 'current': alloc_pct.get(ac.id, 0.0), 'target': targets.get(ac.id),
-             'n_securities': len(ac.securities)}
+             'n_securities': len({s.id for s in ac.securities if not s.is_hybrid}
+                                 | {a.security_id for a in ac.allocations})}
             for ac in _p_asset_classes()]
     rows.sort(key=lambda r: -r['current'])
     return render_template('setup_targets.html', step='targets', rows=rows, total_value=total_value,
@@ -892,8 +900,12 @@ def add_security():
     P = current_portfolio()
     if request.method == 'POST':
         ticker = request.form.get('ticker', '').strip()
-        asset_class_id = _asset_class_from_form()
-        if not ticker:
+        mix, problem = _mix_from_form()
+        asset_class_id = max(mix, key=mix.get) if mix else _asset_class_from_form()
+        if problem:
+            db.session.rollback()          # the lookups may have created a class
+            flash(problem, 'error')
+        elif not ticker:
             flash('Ticker is required', 'error')
         elif not asset_class_id:
             flash('Asset class is required', 'error')
@@ -910,15 +922,19 @@ def add_security():
                 is_illiquid=request.form.get('is_illiquid') == 'on',
                 is_managed=request.form.get('is_managed') == 'on',
                 account_limit=_account_limit_from_form(),
+                buy_status=_buy_status_from_form(BUY_OPEN),
             )
             db.session.add(sec)
             db.session.flush()
+            _apply_mix(sec, mix)
             if request.form.get('price'):
                 set_security_price(sec, float(request.form['price']))
             else:   # same listing already priced in another of your portfolios → reuse it
-                sec.last_price = next((o.last_price for o in same_security_elsewhere(sec) if o.last_price), None)
+                reuse_price_elsewhere(sec)
             db.session.commit()
             flash(f'Security {ticker} added.', 'success')
+            for w in _mix_warnings(sec):
+                flash(w, 'warning')
             return redirect(url_for('securities'))
     return render_template('add_security.html', asset_classes=_p_asset_classes())
 
@@ -931,6 +947,70 @@ def _account_limit_from_form():
     except ValueError:
         return None
     return v if v > 0 else None
+
+
+def _buy_status_from_form(current):
+    v = request.form.get('buy_status')
+    return v if v in BUY_STATUSES else (current or BUY_OPEN)
+
+
+def _mix_from_form():
+    """Hybrid split from the security form (mix_class[] / mix_pct[]).
+    Returns ({asset_class_id: percentage}, error or None). An empty dict means a plain
+    security; None means the form had no such fields (leave the split alone)."""
+    if 'mix_class[]' not in request.form:
+        return None, None
+    from services.entry import find_or_create_asset_class
+    mix = {}
+    try:
+        for name, raw in zip(request.form.getlist('mix_class[]'), request.form.getlist('mix_pct[]')):
+            name = name.strip()
+            pct = parse_amount((raw or '').replace('%', ''), f'Share of {name or "asset class"}', minimum=0)
+            if not name and not pct:
+                continue
+            if not name:
+                raise EntryError(f'Choose an asset class for the {pct:g}% share.')
+            if not pct:
+                raise EntryError(f'Enter the share of {name}, or clear the row.')
+            ac = find_or_create_asset_class(current_portfolio(), name)
+            mix[ac.id] = mix.get(ac.id, 0.0) + pct
+    except EntryError as exc:
+        return None, str(exc)
+    if mix and not abs(sum(mix.values()) - 100) <= 0.01:
+        return None, f'The shares add up to {sum(mix.values()):g}% – they need to total 100%.'
+    return mix, None
+
+
+def _apply_mix(security, mix):
+    """Store the split. One class at 100% is just a plain security in that class."""
+    if mix is None:
+        return
+    if mix:
+        security.asset_class_id = max(mix, key=mix.get)
+    wanted = mix if len(mix) > 1 else {}
+    existing = {a.asset_class_id: a for a in security.allocations}
+    for ac_id, row in existing.items():
+        if ac_id not in wanted:
+            security.allocations.remove(row)
+    for ac_id, pct in wanted.items():
+        if ac_id in existing:
+            existing[ac_id].percentage = pct
+        else:
+            security.allocations.append(SecurityAllocation(asset_class_id=ac_id, percentage=pct))
+    db.session.flush()
+
+
+def _mix_warnings(security):
+    """A slice without a target counts as a 0% target, which holds back buying – say so now."""
+    if not security.is_hybrid:
+        return []
+    targeted = {t.asset_class_id for t in Target.query.filter_by(portfolio_id=security.portfolio_id).all()}
+    missing = [a.asset_class.name for a in security.allocations if a.asset_class_id not in targeted]
+    if not missing:
+        return []
+    return [f'{" and ".join(missing)} {"have" if len(missing) > 1 else "has"} no target, so the rebalancer treats '
+            f'that part of {security.ticker} as unwanted. Set a target for it on the Targets page, or count that '
+            'share under another asset class.']
 
 
 def _asset_class_from_form():
@@ -961,8 +1041,16 @@ def edit_security(security_id):
         if not ticker or _ticker_taken(security.portfolio_id, ticker, exclude_id=security.id):
             flash(f'{ticker or "Ticker"} is missing or already in this portfolio.', 'error')
             return redirect(url_for('edit_security', security_id=security.id))
-        new_class = _asset_class_from_form() or security.asset_class_id
-        plan, problem = _migration_from_form(security, new_class)
+        mix, problem = _mix_from_form()
+        new_class = max(mix, key=mix.get) if mix else (_asset_class_from_form() or security.asset_class_id)
+        plan = None
+        if not problem:
+            plan, problem = _migration_from_form(security, new_class)
+        hybrid = len(mix) > 1 if mix is not None else security.is_hybrid
+        if not problem and hybrid and (plan['default'] or plan['auto'] or _predecessors(security)
+                                       or any(v != 'keep' for v in plan['accounts'].values())):
+            problem = (f'{security.ticker} can\'t be part of a phase-out while it covers several asset classes: '
+                       'a phase-out swaps like for like. To stop buying a security, use "New money" instead.')
         if problem:
             db.session.rollback()          # the asset-class lookup may have created a class
             flash(problem, 'error')
@@ -970,16 +1058,23 @@ def edit_security(security_id):
         security.ticker = ticker
         security.name = request.form.get('name')
         security.asset_class_id = new_class
+        _apply_mix(security, mix)
         _apply_migration_plan(security, plan)
         security.currency = request.form.get('currency', 'CAD')
         security.auto_update_price = request.form.get('auto_update_price') == 'on'
         security.is_illiquid = request.form.get('is_illiquid') == 'on'
         security.is_managed = request.form.get('is_managed') == 'on'
         security.account_limit = _account_limit_from_form()
-        if request.form.get('price'):
-            set_security_price(security, float(request.form['price']))
+        security.buy_status = _buy_status_from_form(security.buy_status)
+        price = float(request.form.get('price') or 0)
+        # The form always posts the price it showed (4 decimals): only a different one is a
+        # new price – saving some other field doesn't mean the price was checked today.
+        if price > 0 and (not security.last_price or price != round(security.last_price, 4)):
+            set_security_price(security, price)
         db.session.commit()
         flash(f'Security {security.ticker} updated successfully.', 'success')
+        for w in _mix_warnings(security):
+            flash(w, 'warning')
         for w in _migration_warnings(security):
             flash(w, 'warning')
         return redirect(url_for('securities'))
@@ -996,7 +1091,7 @@ def edit_security(security_id):
         auto_preview=_auto_preview(security, accounts),
         replacement_options=[s for s in _p_securities()
                              if s.id != security.id and s.asset_class_id == security.asset_class_id
-                             and not s.is_phasing_out],
+                             and not s.is_phasing_out and not s.is_hybrid],
     )
 
 
@@ -1030,6 +1125,8 @@ def _migration_from_form(security, asset_class_id):
             raise EntryError(f'{new.ticker} is in {new.asset_class.name if new.asset_class else "another asset class"}. '
                              'Phase out into a security of the same asset class – to move money between asset '
                              'classes, change the targets instead.')
+        if new.is_hybrid:
+            raise EntryError(f'{new.ticker} covers several asset classes, so it isn\'t a like-for-like replacement.')
         if new.is_phasing_out:
             raise EntryError(f'{new.ticker} is itself being phased out – pick the security it is moving to.')
         cache[raw] = new
@@ -1260,6 +1357,11 @@ def rebalance():
         pending_redemptions=PendingRedemption.query.filter_by(
             portfolio_id=P.id, status='pending').order_by(PendingRedemption.requested_on).all(),
         today=datetime.utcnow().date(),
+        review_items=due_items(P),
+        review_max_days=max_age_days(P),
+        # The plan the user was asking for when the price check interrupted it
+        review_args={'taxable': request.args.get('taxable') if request.args.get('taxable') in ('allow', 'never') else '',
+                     'loss_switch': '1' if request.args.get('loss_switch') == '1' else ''},
     )
 
 
@@ -1282,6 +1384,10 @@ def _regenerate_plan(override=None, loss_switch=False):
     """Run the optimiser and remember the summary (and any taxable-sell / loss-switch opt-in)."""
     P = current_portfolio()
     txns, summary = generate_plan(P, taxable_override=override, loss_switch=loss_switch)
+    old = due_items(P)
+    if old:
+        summary['notes'].insert(0, f'Planned on figures not checked in the last {max_age_days(P)} days: '
+                                   f'{describe(old)}. If they have moved, update them and plan again.')
     summary['override'] = override
     summary['loss_switch_accepted'] = bool(loss_switch)
     summary['generated_at'] = datetime.utcnow().isoformat() + 'Z'
@@ -1306,12 +1412,39 @@ def generate_rebalance():
         except PriceSheetError as exc:
             db.session.rollback()
             flash(f'Prices could not be updated ({exc}) – the plan uses the last prices you have.', 'warning')
+    # Private funds etc. have no feed: ask for current figures first, unless told to go ahead.
+    P = current_portfolio()
+    if request.form.get('skip_price_check') != '1':
+        due = due_items(P)
+        if due:
+            n = len(due)
+            flash(f'Before planning, check {n} price{"s" if n != 1 else ""} that nothing updates automatically.', 'info')
+            return redirect(url_for('rebalance', taxable=override, loss_switch='1' if loss_switch else None,
+                                    _anchor='price-review'))
     try:
         txns = _regenerate_plan(override, loss_switch=loss_switch)
         flash(f'Generated {len(txns)} rebalance transactions', 'success')
     except Exception as exc:
         log.exception('Error generating rebalance plan')
         flash(f'Error generating rebalance plan: {exc}', 'error')
+    return redirect(url_for('rebalance'))
+
+
+@app.route('/prices/review', methods=['POST'])
+@login_required
+def review_prices():
+    """Save (or confirm) typed prices and values; then plan, when that's the button used."""
+    try:
+        changed = apply_review(current_portfolio(), request.form)
+        db.session.commit()
+    except EntryError as exc:
+        db.session.rollback()
+        flash(f'Nothing was saved. {exc}', 'error')
+        return redirect(url_for('rebalance', taxable=request.form.get('taxable') or None,
+                                loss_switch=request.form.get('loss_switch') or None, _anchor='price-review'))
+    flash('Updated ' + '; '.join(changed) + '.' if changed else 'Prices confirmed – nothing changed.', 'success')
+    if request.form.get('then') == 'plan':
+        return generate_rebalance()
     return redirect(url_for('rebalance'))
 
 
@@ -1596,7 +1729,8 @@ def settings():
     P = current_portfolio()
     others = Portfolio.query.filter(Portfolio.user_id == current_user.id, Portfolio.id != P.id) \
                             .order_by(Portfolio.id).all()
-    return render_template('settings.html', user=current_user, portfolio=P, other_portfolios=others)
+    return render_template('settings.html', user=current_user, portfolio=P, other_portfolios=others,
+                           manual_price_max_days=max_age_days(P))
 
 
 @app.route('/settings/update', methods=['POST'])
@@ -1632,6 +1766,13 @@ def update_settings():
             flash('Loss-switch threshold must be a percentage', 'error')
             return redirect(url_for('settings'))
     P.sl_link_portfolio_id = link
+    raw = (request.form.get('manual_price_max_days') or '').strip()
+    if raw:
+        try:
+            P.manual_price_max_days = max(0, min(int(float(raw)), 365))
+        except (ValueError, OverflowError):
+            flash('Days before checking typed prices must be a whole number', 'error')
+            return redirect(url_for('settings'))
     price_sheet_id = request.form.get('price_sheet_id', '').strip()
     if price_sheet_id and price_sheet_id != current_user.price_sheet_id:
         current_user.price_sheet_id = price_sheet_id
@@ -1712,6 +1853,9 @@ def _copy_setup(src, dst):
             portfolio_id=dst.id, ticker=sec.ticker, name=sec.name, asset_class_id=ac_map[sec.asset_class_id].id,
             currency=sec.currency, auto_update_price=sec.auto_update_price,
             is_illiquid=sec.is_illiquid, is_managed=sec.is_managed, last_price=sec.last_price,
+            price_updated_at=sec.price_updated_at, buy_status=sec.buy_status,
+            allocations=[SecurityAllocation(asset_class_id=ac_map[a.asset_class_id].id, percentage=a.percentage)
+                         for a in sec.allocations],
             account_limit=sec.account_limit, migration_sl_link=sec.migration_sl_link)
         db.session.add(sec_map[sec.id])
     db.session.flush()
@@ -1832,7 +1976,10 @@ def api_get_holdings():
             'currency': h.security.currency,  
             'value': h.market_value,
             'value_base_currency': h.market_value_in_base_currency(exchange_rates),
-            'asset_class': h.security.asset_class.name, 
+            'asset_class': h.security.asset_class.name,
+            'asset_classes': {a.asset_class.name: a.percentage for a in h.security.allocations}
+                             or {h.security.asset_class.name: 100.0},
+            'buy_status': h.security.buy_status or BUY_OPEN,
             'is_illiquid': h.security.is_illiquid,
             'is_managed': h.security.is_managed,
             'account_limit': h.security.account_limit,

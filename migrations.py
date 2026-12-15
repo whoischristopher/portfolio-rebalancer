@@ -52,6 +52,12 @@ ADDED_COLUMNS = [
     # Per-account maximum allocation (managed products such as private equity / credit)
     ('securities', 'account_limit', 'FLOAT'),
     ('holdings', 'broker_accounts', 'INTEGER DEFAULT 1'),
+    # Products closed to new positions; age of typed prices (left NULL = unknown, so typed
+    # ones are asked about before the first plan after upgrading)
+    ('securities', 'buy_status', "VARCHAR(10) DEFAULT 'open'"),
+    ('securities', 'price_updated_at', 'DATETIME'),
+    ('holdings', 'valued_at', 'DATETIME'),
+    ('portfolios', 'manual_price_max_days', 'INTEGER DEFAULT 3'),
 ]
 
 # Tables scoped to a portfolio. Those with a user_id column are backfilled from it.

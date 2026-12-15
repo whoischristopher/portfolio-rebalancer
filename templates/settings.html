@@ -54,6 +54,14 @@
             </small>
         </div>
         <div class="form-group">
+            <label for="manual_price_max_days">Check typed prices older than (days)</label>
+            <input type="number" step="1" min="0" max="365" id="manual_price_max_days" name="manual_price_max_days" value="{{ manual_price_max_days }}">
+            <small style="color: var(--muted);">
+                Private funds and other holdings your price sheet can't update. Before a plan is generated, you're asked to update
+                or confirm any that haven't been checked for this long. 0 turns the check off.
+            </small>
+        </div>
+        <div class="form-group">
             <label for="balanced_threshold">Balanced Allocation Threshold (%)</label>
             <input type="number" 
                    step="0.1" 

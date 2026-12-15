@@ -51,6 +51,7 @@
             <input type="number" step="0.01" min="0" id="account_limit" name="account_limit" value="" placeholder="No limit">
             <small class="help">For products the broker holds as accounts of their own with a maximum allocation each (e.g. private equity $220,000, private credit $440,000), in the security's currency. The plan never buys a holding past this × the number of broker accounts it's spread over (set on each holding). Leave blank for no limit.</small>
         </div>
+        {% set sec = none %}{% include "_security_mix.html" %}
         <div class="btn-row">
             <button type="submit" class="btn btn-primary">Add security</button>
             <a href="{{ url_for('securities') }}" class="btn btn-ghost">Cancel</a>

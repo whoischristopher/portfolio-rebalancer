@@ -35,6 +35,8 @@
     {% endif %}
 </div>
 
+{% include "_price_review.html" %}
+
 {% if plan and plan.redemptions %}
 <div class="card" style="border-left: 5px solid var(--warn); background: var(--warn-soft);">
     <h2 style="color: var(--warn);">⚠️ Action needed: file a redemption request</h2>
@@ -205,6 +207,7 @@
             <li><strong>Number of trades</strong> (plus your per-trade cost from Settings).</li>
             <li><strong>Number of positions</strong> &ndash; new positions are discouraged, and a small, scattered position gets closed out when that's cheap.</li>
             <li><strong>Illiquid holdings</strong> (marked on the Securities page) are never sold. If they alone put a class over target, that class's target is raised to match and the others are reduced proportionally. If that's beyond your band, the page asks you to file a redemption request; once you record it, those units are left out of planning until the money arrives.</li>
+            <li><strong>Hybrid funds</strong> (several asset classes in one product) count toward each class by their share, so a buy is only made when it helps more than it pushes other classes off target. Products closed to new positions are only topped up where you already hold them.</li>
             <li><strong>Account priority</strong> from the Securities page &ndash; a preference, not a hard rule. Restrictions are hard rules.</li>
         </ol>
         <p><strong>Two stages:</strong> first the fewest, cheapest trades that bring every class inside its band (if everything is already inside, nothing is traded). Then those same trades &ndash; no more of them and no extra capital gain &ndash; are re-sized to land as close to target as possible, furthest-off classes first.</p>

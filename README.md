@@ -30,7 +30,8 @@ superficial losses in check. Built for Canadian investors (CAD base currency, US
 - Prices from your own Google Sheet (`GOOGLEFINANCE`), refreshed automatically when stale
 - An optimiser (mixed-integer program) that plans all trades at once: drift band, realised gains, trade count,
   account preferences, superficial-loss rule, illiquid and provider-managed holdings, per-account maximum
-  allocations
+  allocations, hybrid funds covering several asset classes, products closed to new positions
+- A check of typed prices (private funds etc.) before each plan when they haven't been updated for a few days
 - Dashboard showing each asset class's drift from target against the balanced band
 - Amounts shown as `$` in the portfolio's base currency and `US$` (or `C$`) for the other currency
 
@@ -84,6 +85,18 @@ Securities and Targets can be edited on their own pages.
   holding spread over several broker accounts (put them in one with room), and an asset class left short because
   every account is full – the cue to open another broker account and raise the count. A holding not yet held counts
   as one broker account (you'd open it first).
+- **New money** (Edit security): *Open*; *Top up existing positions only* – for a product the provider has closed to new
+  positions: still bought in accounts that hold it, up to the maximum above, never started in another; or *Closed* –
+  never bought. Existing holdings stay either way.
+- **Hybrid funds** (Edit security → *Covers several asset classes*): one product split by percentage, e.g. a private
+  market fund of 40% private equity / 35% private infrastructure / 25% private credit. Every dollar held, bought or
+  redeemed counts toward each class by its share. The optimiser buys it as long as that fixes more drift than it
+  causes, and uses single-class products (where still open, with room) to fill the gaps.
+  - Each class needs a **target**. A share whose class has none counts as a 0% target, which holds back buying; you're
+    warned on save and in the plan. To not track a class on its own, add its share to another (e.g. 75% / 25%).
+  - A hybrid can only move its classes in its fixed ratio. If it's the only way left to add to a class, set targets
+    that ratio can reach; the plan notes say when a class is stuck short for this reason.
+  - Hybrids can't be phased out or be a replacement, since the swap wouldn't be like for like.
 - **Phasing out (gradual migration)** – Edit security → *Replace with*: move from one security to another in the
   same asset class (e.g. a less tax-efficient ETF to a more efficient one). The phase-out is a **by-product of
   rebalancing**, never a rush:
@@ -131,6 +144,15 @@ Securities and Targets can be edited on their own pages.
   When they're older than the refresh interval (Settings, default 15 minutes; 0 = off) those pages update them in the
   background and reload; generating a plan updates them first. A failed read keeps the old prices and shows a small
   "couldn't update" note (hover for the reason). GOOGLEFINANCE quotes can lag by up to 20 minutes.
+- **Typed prices are checked before planning.** Nothing updates the price of a private fund or a direct-indexing account,
+  so generating a plan first lists any holding whose figure hasn't been entered or confirmed for more than 3 days
+  (Settings, *Check typed prices older than*, per portfolio; 0 = off). Update or confirm them and the plan follows, or
+  plan with the old figures and the plan notes say so.
+  - Held at **$1 a unit**: enter each position's total value as the provider shows it. The quantity changes, book value
+    doesn't (growth isn't a cost). Record deposits and withdrawals on the holding instead.
+  - Any other typed price: enter the price per unit, once for all accounts (and your other portfolios).
+  - A sheet-priced security is listed too if the sheet has given it no price for that long.
+  - Re-planning after you record a trade doesn't stop to ask.
 - Each plan records when it was made and which prices it used; the Rebalance page warns when prices are newer than
   the plan, so share counts may be off.
 - **Exchange rates** (CAD/USD, spot – no FX spread) come from exchangerate-api.com and are cached for 4 hours; if the
@@ -303,7 +325,7 @@ python -m pytest tests/ -q
 ```
 Layout: `app.py` (routes), `models.py`, `migrations.py`, `rebalancer.py` (database ↔ optimiser), `services/`
 (`optimizer.py`, `prices.py`, `fx.py`, `portfolio.py`, `entry.py` for data entry, `money.py` for amount formatting,
-`db_guard.py` for the missing-database check),
+`price_review.py` for the check of typed prices, `db_guard.py` for the missing-database check),
 `templates/`, `static/` (`app.css`, `app.js`), `tests/`.
 
 ## Dependencies

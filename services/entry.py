@@ -9,7 +9,7 @@ from datetime import date
 
 from extensions import db
 from models import AssetClass, Holding, Security
-from services.prices import normalize_ticker, same_security_elsewhere, set_security_price
+from services.prices import normalize_ticker, reuse_price_elsewhere, set_security_price
 
 # Canadian registered (tax-sheltered) account types. Choosing one of these ticks the
 # "registered" box; the box itself stays editable for anything unusual.
@@ -131,7 +131,7 @@ def resolve_security(portfolio, ticker, *, name=None, asset_class_name=None, cur
         db.session.flush()
         created = True
         if price is None:   # same listing already priced in another of your portfolios → reuse it
-            sec.last_price = next((o.last_price for o in same_security_elsewhere(sec) if o.last_price), None)
+            reuse_price_elsewhere(sec)
     if price is not None and price > 0:
         set_security_price(sec, price)
     return sec, created

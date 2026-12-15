@@ -6,6 +6,16 @@ from extensions import db
 # its own, so the app asks for the statement date and flags it after this many days.
 BOOK_VALUE_STALE_DAYS = 90
 
+# Days after which a price nobody feeds automatically has to be checked before a plan is
+# made (Portfolio.manual_price_max_days; 0 = never ask).
+MANUAL_PRICE_MAX_DAYS = 3
+
+# Security.buy_status: may the plan put money into it?
+BUY_OPEN = 'open'            # anywhere the account restrictions allow
+BUY_EXISTING = 'existing'    # only accounts that already hold it (no new positions)
+BUY_CLOSED = 'closed'        # no new money at all
+BUY_STATUSES = (BUY_OPEN, BUY_EXISTING, BUY_CLOSED)
+
 class User(UserMixin, db.Model):
     '''User model for authentication'''
     __tablename__ = 'users'
@@ -67,6 +77,8 @@ class Portfolio(db.Model):
     # realises a loss of at least this % of its book value (the replacement must not be
     # treated as identical property). Shown as an opt-in offer on the Rebalance page.
     loss_switch_min_pct = db.Column(db.Float, default=20.0)
+    # Ask to check typed prices/values older than this many days before planning. 0 = never.
+    manual_price_max_days = db.Column(db.Integer, default=MANUAL_PRICE_MAX_DAYS)
     last_plan_summary = db.Column(db.Text)                        # JSON from rebalancer.generate_plan
     # Optional: also respect the superficial-loss rule against trades recorded in this
     # other portfolio (e.g. your spouse's – an affiliated person). NULL = off (default).
@@ -142,6 +154,10 @@ class Holding(db.Model):
     # "TFSA – Private Equity" accounts because the first one reached its limit → 2, and
     # the holding may grow to 2 × the limit. NULL/0 is read as 1.
     broker_accounts = db.Column(db.Integer, nullable=True, default=1)
+    # When this position's value was last entered or confirmed (UTC). Used for $1-a-unit
+    # securities, where the value lives in the quantity (see services/price_review.py).
+    # NULL = unknown (rows from before this column existed).
+    valued_at = db.Column(db.DateTime, nullable=True, default=datetime.utcnow)
     notes = db.Column(db.Text)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -326,6 +342,7 @@ class AssetClass(db.Model):
     securities = db.relationship('Security', back_populates='asset_class', cascade='all, delete-orphan')
 
     targets = db.relationship('Target', back_populates='asset_class', cascade='all, delete-orphan')
+    allocations = db.relationship('SecurityAllocation', back_populates='asset_class', cascade='all, delete-orphan')
 
 
 # ---------- Security / SecurityPreference Models ---------- #
@@ -348,6 +365,11 @@ class Security(db.Model):
     # underlying stock trades are the real dispositions.
     is_managed = db.Column(db.Boolean, default=False)
     last_price = db.Column(db.Float, nullable=True)   # THE price (security currency); holdings mirror it
+    # When last_price was last read from the sheet, typed or confirmed (UTC). NULL = unknown.
+    price_updated_at = db.Column(db.DateTime, nullable=True, default=datetime.utcnow)
+    # Can the plan buy it? One of BUY_STATUSES, e.g. 'existing' for a product the provider
+    # closed to new positions but still lets you top up.
+    buy_status = db.Column(db.String(10), default=BUY_OPEN)
     # Broker's maximum allocation per account, by market value, in the security's currency
     # (e.g. $220k for a private equity fund held as its own broker account). The plan never
     # buys a holding past account_limit × Holding.broker_accounts. NULL = no limit.
@@ -376,8 +398,34 @@ class Security(db.Model):
 
     # Optional if you want holdings to reference this security directly
     holdings = db.relationship('Holding', back_populates='security', cascade='all, delete-orphan')
+    # Hybrid product: the asset classes it's spread over (empty = all in asset_class).
+    allocations = db.relationship('SecurityAllocation', back_populates='security', cascade='all, delete-orphan',
+                                  order_by='SecurityAllocation.percentage.desc()')
     account_replacements = db.relationship('SecurityReplacement', foreign_keys='SecurityReplacement.security_id',
                                            back_populates='security', cascade='all, delete-orphan')
+
+    @property
+    def is_hybrid(self):
+        return bool(self.allocations)
+
+    @property
+    def class_weights(self):
+        """{asset_class_id: fraction of its value}; a plain security is 100% in its class."""
+        if self.allocations:
+            return {a.asset_class_id: a.percentage / 100 for a in self.allocations}
+        return {} if self.asset_class_id is None else {self.asset_class_id: 1.0}
+
+    @property
+    def asset_class_label(self):
+        """'Bonds', or 'Private Equity 40%, Infrastructure 35%, …' for a hybrid."""
+        if self.allocations:
+            return ', '.join(f'{a.asset_class.name} {a.percentage:g}%' for a in self.allocations)
+        return self.asset_class.name if self.asset_class else '—'
+
+    @property
+    def is_unit_priced(self):
+        """Typed price of exactly 1: the position's value is kept in the quantity."""
+        return not self.auto_update_price and self.last_price is not None and abs(self.last_price - 1) < 1e-9
 
     def override_for(self, account_id):
         """This account's own choice: a SecurityReplacement row (replacement None = keep), or None."""
@@ -403,6 +451,22 @@ class Security(db.Model):
             if r.replacement and r.replacement not in out:
                 out.append(r.replacement)
         return out
+
+
+class SecurityAllocation(db.Model):
+    """One asset class of a hybrid security and its share, e.g. a private market fund that
+    is 40% private equity, 35% infrastructure, 25% private credit. A security's rows add up
+    to 100; Security.asset_class is the largest of them."""
+    __tablename__ = 'security_allocations'
+    __table_args__ = (db.UniqueConstraint('security_id', 'asset_class_id', name='uq_security_allocation_class'),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    security_id = db.Column(db.Integer, db.ForeignKey('securities.id'), nullable=False, index=True)
+    asset_class_id = db.Column(db.Integer, db.ForeignKey('asset_classes.id'), nullable=False)
+    percentage = db.Column(db.Float, nullable=False)
+
+    security = db.relationship('Security', back_populates='allocations')
+    asset_class = db.relationship('AssetClass', back_populates='allocations')
 
 
 class SecurityReplacement(db.Model):
