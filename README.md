@@ -13,6 +13,7 @@ superficial losses in check. Built for Canadian investors (CAD base currency, US
 - [Accounts and tax status](#accounts-and-tax-status)
 - [Securities](#securities)
 - [Prices and exchange rates](#prices-and-exchange-rates)
+- [Asset class groups](#asset-class-groups)
 - [How the rebalancer works](#how-the-rebalancer-works)
 - [Recording executed trades](#recording-executed-trades)
 - [Multiple portfolios](#multiple-portfolios)
@@ -31,6 +32,7 @@ superficial losses in check. Built for Canadian investors (CAD base currency, US
 - An optimiser (mixed-integer program) that plans all trades at once: drift band, realised gains, trade count,
   account preferences, superficial-loss rule, illiquid and provider-managed holdings, per-account maximum
   allocations, hybrid funds covering several asset classes, products closed to new positions
+- Asset class groups: one target for, say, all bonds, with the fund chosen per account type
 - A check of typed prices (private funds etc.) before each plan when they haven't been updated for a few days
 - Dashboard showing each asset class's drift from target against the balanced band
 - Amounts shown as `$` in the portfolio's base currency and `US$` (or `C$`) for the other currency
@@ -157,6 +159,42 @@ Securities and Targets can be edited on their own pages.
   the plan, so share counts may be off.
 - **Exchange rates** (CAD/USD, spot – no FX spread) come from exchangerate-api.com and are cached for 4 hours; if the
   site is unreachable the last cached rate is used.
+
+## Asset class groups
+Optional (Settings → *Asset class groups*). A group gives several asset classes **one target** and leaves the split to
+the plan, based on which accounts have cash. Example:
+
+| | |
+|---|---|
+| Bonds | target 11% |
+| Range of each class | Canadian bonds 5–11%, US bonds 0–4% |
+| RRSP, LIRA buy | BIV, then ZAG |
+| TFSA buys | ZAG |
+| Non-Registered buys | ZSDB, then ZDB |
+| Maximum for one security | ZSDB 3% |
+
+All percentages are of the whole portfolio, cash included.
+- **The group is planned as one class.** Its classes have no target of their own, and the split between them never
+  causes a trade.
+- **Buying order:** each account buys its type's first choice. The next one is used only when the earlier ones are at
+  a limit (class maximum, security maximum, maximum per broker account) or can't be bought there (restricted, no
+  price, phased out, sold at a loss in the last 30 days). The order wins over topping up an existing position. An
+  account type with no order doesn't buy the group; Settings points these out. A *Restricted* security stays
+  restricted.
+- **Maximums steer buys only.** A class or security that grows past its maximum isn't sold; new money goes elsewhere.
+- **Minimums** get the group's new money first, ahead of the buying order, but never cause a trade.
+- **Over target:** registered accounts sell first, so there's no tax – except that a non-registered holding at a loss
+  goes before them. A class past its maximum is trimmed first, then later choices before earlier ones.
+- **At or under target, nothing in the group is sold – with one last resort.** Cash can't move between accounts, so another
+  class may be stuck: say US equity is short, only allowed in the RRSP, and the cash is in a non-registered account. If
+  that class is **outside its band** and **nothing simpler fixes it**, the plan sells bonds in the RRSP to make room and
+  rebuys bonds in the non-registered account, back to target in one go. The plan notes say so. A non-registered holding
+  at a loss is never used for this.
+- **The reverse also holds:** a class that isn't over its band isn't sold to make room for the group while the group can be
+  bought with cash somewhere.
+- Small leftovers stay in cash when they aren't worth another position, and the plan notes say why.
+- A class can be in one group only, the target must be between the sum of the minimums and the sum of the maximums, and
+  all targets (groups included) must total 100% before a plan is made.
 
 ## How the rebalancer works
 The plan comes from an optimiser (mixed-integer program, solved with HiGHS via SciPy) that weighs all possible trades
@@ -325,7 +363,7 @@ python -m pytest tests/ -q
 ```
 Layout: `app.py` (routes), `models.py`, `migrations.py`, `rebalancer.py` (database ↔ optimiser), `services/`
 (`optimizer.py`, `prices.py`, `fx.py`, `portfolio.py`, `entry.py` for data entry, `money.py` for amount formatting,
-`price_review.py` for the check of typed prices, `db_guard.py` for the missing-database check),
+`price_review.py` for the check of typed prices, `groups.py` for asset class groups, `db_guard.py` for the missing-database check),
 `templates/`, `static/` (`app.css`, `app.js`), `tests/`.
 
 ## Dependencies

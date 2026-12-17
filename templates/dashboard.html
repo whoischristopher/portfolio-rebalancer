@@ -78,7 +78,7 @@
         {% set diff = r.current - r.target %}
         {% set outside = (diff|abs) > band + 1e-9 %}
         <div class="alloc-row">
-        <div class="alloc-name">{{ r.name }}<span class="sub num">{{ r.value|money(none, 0) }}</span></div>
+        <div class="alloc-name">{{ r.name }}<span class="sub num">{{ r.value|money(none, 0) }}</span>{% for m in r.members %}<span class="sub num">{{ m.name }} {{ '%.1f'|format(m.current) }}%</span>{% endfor %}</div>
         <div class="track" role="img" aria-label="{{ r.name }}: {{ '%+.2f'|format(diff) }} points from its {{ '%g'|format(r.target) }}% target{{ ', outside the band' if outside }}">
             <div class="track-band" style="left: {{ 50 - band * half }}%; width: {{ band * half * 2 }}%;"></div>
             <div class="track-fill {{ 'outside' if outside else 'within' }}"

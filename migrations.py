@@ -58,6 +58,7 @@ ADDED_COLUMNS = [
     ('securities', 'price_updated_at', 'DATETIME'),
     ('holdings', 'valued_at', 'DATETIME'),
     ('portfolios', 'manual_price_max_days', 'INTEGER DEFAULT 3'),
+    ('securities', 'portfolio_cap_pct', 'FLOAT'),
 ]
 
 # Tables scoped to a portfolio. Those with a user_id column are backfilled from it.

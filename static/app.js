@@ -400,11 +400,30 @@
     if (warn.length && !confirm(warn.join('\n') + '\n\nRecord it anyway?')) e.preventDefault();
   });
 
+  /* ---------- Asset class groups: only offer securities of the ticked classes ---------- */
+  function syncGroupForm(form) {
+    const on = new Set([...form.querySelectorAll('[data-group-class]:checked')].map((b) => b.dataset.groupClass));
+    form.querySelectorAll('[data-class-field]').forEach((i) => { i.disabled = !on.has(i.dataset.classField); });
+    form.querySelectorAll('[data-class-row]').forEach((r) => {
+      r.hidden = !on.has(r.dataset.classRow);
+      r.querySelectorAll('input').forEach((i) => { i.disabled = r.hidden; });
+    });
+    form.querySelectorAll('[data-group-pick] option[data-class]').forEach((o) => {
+      const off = !on.has(o.dataset.class);
+      o.hidden = off; o.disabled = off;
+      if (off && o.selected) o.closest('select').value = '';
+    });
+  }
+  document.addEventListener('change', (e) => {
+    if (e.target.matches('[data-group-class]')) syncGroupForm(e.target.closest('[data-group-form]'));
+  });
+
   /* ---------- Init ---------- */
   document.addEventListener('DOMContentLoaded', () => {
     document.querySelectorAll('[data-account-scope]').forEach(syncRegistered);
     document.querySelectorAll('.entry-row .f-ticker').forEach((i) => { if (i.value.trim()) checkTicker(i.closest('.entry-row')); });
     document.querySelectorAll('form').forEach(updateTargetTotal);
+    document.querySelectorAll('[data-group-form]').forEach(syncGroupForm);
     localTimes(document);
     // Skip the background refresh right after a form post failed to update prices.
     if (!document.querySelector('.alert-error')) refreshIfStale();

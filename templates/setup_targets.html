@@ -33,6 +33,13 @@
                 {% else %}
                 <tr><td colspan="3" class="muted">No asset classes yet – they're created as you enter holdings, or add one below.</td></tr>
                 {% endfor %}
+                {% for g in groups %}
+                <tr class="target-row">
+                    <td><strong>{{ g.name }}</strong><span class="sub" style="white-space: normal;">group of {{ g.members|map(attribute='name')|join(', ') }} – <a href="{{ url_for('edit_group', group_id=g.group_id) }}">edit in Settings</a></span></td>
+                    <td class="text-right num muted">{{ '%.1f'|format(g.current) }}%</td>
+                    <td class="text-right"><input type="text" data-target-input value="{{ '%g'|format(g.target) }}" readonly tabindex="-1" aria-label="Target for {{ g.name }}"> %</td>
+                </tr>
+                {% endfor %}
                 <tr class="target-row">
                     <td><input type="text" name="new_ac_name[]" placeholder="+ Another asset class (e.g. Bonds)" style="width: 100%; max-width: 22rem;"></td>
                     <td class="text-right muted num">0.0%</td>
