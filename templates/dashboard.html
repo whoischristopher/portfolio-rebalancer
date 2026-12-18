@@ -78,6 +78,11 @@
             <div class="stat-value num">{% if spending.t3_held is not none %}{{ spending.t3_held|money(none, 0) }}{% else %}<small>—</small>{% endif %}</div>
         </div>
     </div>
+    {% set need = spending.need %}
+    {% set y1 = spending.external_years or 0 %}{% set y2 = (spending.t2_held or 0) / need %}{% set y3 = (spending.t3_held or 0) / need %}{% set yp = total_value / need %}
+    <p class="small" style="padding: 0 1.5rem;" id="years-covered"><strong>Years of spending covered:</strong>
+        T1 {{ '%.1f'|format(y1) }} (target, not tracked) · T2 {{ '%.1f'|format(y2) }} · T3 {{ '%.1f'|format(y3) }} ·
+        whole portfolio {{ '%.1f'|format(yp) }} · <strong>total {{ '%.1f'|format(y1 + yp) }}</strong> (T1 target + portfolio)</p>
     {% for p in spending.problems %}<p class="small" style="color: var(--danger); padding: 0 1.5rem;">{{ p }}</p>{% endfor %}
 </div>
 {% endif %}

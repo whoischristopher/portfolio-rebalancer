@@ -623,6 +623,8 @@ def generate_plan(portfolio, taxable_override: str | None = None, loss_switch: b
         problem = replace(problem, loss_switch=switch_set)
     if trim:
         problem = replace(problem, trim_over_max=True)
+    problem, w_notes = _withdrawal_rules(portfolio, problem)
+    notes += w_notes
     result = solve(problem)
     summary = _summarise(result, problem)
     summary["review"] = _review_items(portfolio, result, problem)
@@ -679,6 +681,78 @@ def generate_plan(portfolio, taxable_override: str | None = None, loss_switch: b
              portfolio.id, mode, len(txns), result.taxable_sells, result.realized_gain,
              [problem.class_names[k] for k in result.out_of_band], result.status)
     return txns, summary
+
+
+#: Extra cost per $ of equities sold for a withdrawal while they're below target: well above
+#: taxes and tickets, so short-term (T2) holdings go first, but less than drift outside a band.
+EQUITY_WITHDRAWAL_PENALTY = 0.05
+#: … and per $ of broad (T3) bonds when equities can't be sold: short-term (T2) goes first.
+T3_WITHDRAWAL_PENALTY = 0.01
+
+
+def _withdrawal_rules(portfolio, problem):
+    """Spending tiers, rule 14: where a planned withdrawal comes from inside its account.
+    Equities (every class outside the short-term tier's group) at or above target: as usual.
+    Below target: short-term (T2) holdings there are sold first. More than the floor
+    (Portfolio.equity_floor_pct, relative to target) below: equities aren't sold for it."""
+    from services.spending import planned_withdrawal, t2_group
+    w = planned_withdrawal(portfolio)
+    if not w:
+        return problem, []
+    g, tagged, _ = t2_group(portfolio)
+    if g is None:
+        return problem, []
+    stand_in = -g.id
+    equity = {k for k in problem.targets if k != stand_in}
+    eq_target = sum(problem.targets[k] for k in equity)
+    if eq_target <= 0:
+        return problem, []
+    price = {s.id: s.price for s in problem.securities}
+    secs = {s.id: s for s in problem.securities}
+    t2 = {s.id for s in tagged}
+    total = sum(a.cash for a in problem.accounts)
+    eq_value = 0.0
+    for pos in problem.positions:
+        v = pos.quantity * price.get(pos.security_id, 0.0)
+        total += v
+        sec = secs.get(pos.security_id)
+        if sec is not None:
+            eq_value += v * sum(wt for k, wt in sec.exposure.items() if k in equity)
+    eq_pct = eq_value / total * 100 if total > 0 else 0.0
+    if eq_pct >= eq_target - 1e-9:
+        return problem, []
+    a_id = w["account_id"]
+    floor = portfolio.equity_floor_pct if portfolio.equity_floor_pct is not None else 10.0
+    here = {pos.security_id for pos in problem.positions if pos.account_id == a_id and pos.quantity > 0}
+    eq_here = {s_id for s_id in here if s_id not in t2 and any(k in equity for k in secs[s_id].exposure)}
+    t2_here = here & t2
+    name = next((a.name for a in problem.accounts if a.id == a_id), "the account")
+    hard = eq_pct < eq_target * (1 - floor / 100)
+    bonds_here = {s_id for s_id in here if s_id not in eq_here}          # T2 and T3 (the group's)
+    if hard:
+        cash = next((a.cash for a in problem.accounts if a.id == a_id), 0.0)
+        room = cash + sum(pos.quantity * price.get(pos.security_id, 0.0) for pos in problem.positions
+                          if pos.account_id == a_id and pos.security_id in bonds_here)
+        if room < -1:                     # can't be raised without equities: say so, plan as usual
+            return problem, [f"Withdrawal: equities are more than {floor:g}% below target, but {name} doesn't hold "
+                             "enough cash and bonds to raise it, so equities may be sold. Pick another account, "
+                             "or a smaller amount, to avoid that."]
+    notes = [f"Withdrawal: equities are {eq_pct:.1f}% against a {eq_target:g}% target, so "
+             + (f"more than {floor:g}% below it – no equities are sold for it" if hard
+                else "short-term (T2) holdings are sold for it before equities")
+             + f" ({', '.join(sorted(secs[s].ticker for s in t2_here))} in {name})."]
+    if not t2_here:
+        notes = [f"Withdrawal: equities are {eq_pct:.1f}% against a {eq_target:g}% target, but {name} holds no "
+                 "short-term (T2) security, so the plan raises it there as usual"
+                 + (f" – which may sell equities more than {floor:g}% below target. Pick an account that holds T2 "
+                    "to avoid that." if hard else ".")]
+        return problem, notes
+    return replace(problem,
+                   sell_anyway=problem.sell_anyway | {(a_id, s) for s in (bonds_here if hard else t2_here)},
+                   no_sell=problem.no_sell | ({(a_id, s) for s in eq_here} if hard else set()),
+                   sell_penalty={**problem.sell_penalty,
+                                 **({(a_id, s): T3_WITHDRAWAL_PENALTY for s in bonds_here - t2_here} if hard
+                                    else {(a_id, s): EQUITY_WITHDRAWAL_PENALTY for s in eq_here})}), notes
 
 
 def _review_items(portfolio, result, problem) -> list[dict]:

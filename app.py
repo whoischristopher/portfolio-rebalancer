@@ -32,7 +32,7 @@ db.init_app(app)
 
 from models import User, Portfolio, Account, Holding, Security, BOOK_VALUE_STALE_DAYS
 from models import (BUY_OPEN, BUY_STATUSES, AllocationGroup, AllocationGroupMember, ClassAccountPreference,
-                    GroupAccountPreference, PlanOverride)
+                    GroupAccountPreference, PlanOverride, Withdrawal)
 from models import SecurityAllocation
 from models import Target, AssetClass, ExchangeRate, RebalanceTransaction, PendingRedemption
 import migrations
@@ -337,6 +337,10 @@ def delete_account(account_id):
     from models import SecurityReplacement
     SecurityReplacement.query.filter_by(account_id=account.id).delete()
     PlanOverride.query.filter_by(account_id=account.id).delete()
+    Withdrawal.query.filter_by(account_id=account.id).update({'account_id': None})
+    P = account.portfolio
+    if P is not None and P.withdrawal_account_id == account.id:
+        P.withdrawal_account_id = None
     db.session.delete(account)
     db.session.commit()
     flash(f'Account "{account.name}" deleted successfully', 'success')
@@ -1623,6 +1627,7 @@ def withdrawal_done():
         return redirect(url_for('rebalance', _anchor='withdrawal'))
     account.spend_cash(amount, account.currency or base, get_exchange_rates(P))
     P.planned_withdrawal = None
+    db.session.add(Withdrawal(portfolio_id=P.id, account_id=account.id, amount=w['amount'], date=date.today()))
     db.session.commit()
     _regenerate_after_change(f'Withdrawal recorded: {account.name} cash reduced by '
                              f'{fmt_money(amount, account.currency or base, base, 0)}.')
@@ -1979,7 +1984,12 @@ def update_spending():
             retirement_date=day('retirement_date', 'Withdrawals start'),
             tiers_lead_years=num('tiers_lead_years', 'Years before', 0, 30) or 0.0,
             external_cash_years=num('external_cash_years', 'External cash years', 0, 50) or None,
-            short_term_years=num('short_term_years', 'Short-term years', 0, 50) or None)
+            short_term_years=num('short_term_years', 'Short-term years', 0, 50) or None,
+            equity_floor_pct=num('equity_floor_pct', 'Equity floor', 0, 100)
+            if (f.get('equity_floor_pct') or '').strip() else 10.0)
+        raw = (f.get('withdrawal_account_id') or '').strip()
+        acct = Account.query.filter_by(id=int(raw), portfolio_id=P.id).first() if raw.isdigit() else None
+        values['withdrawal_account_id'] = acct.id if acct else None
     except ValueError as exc:
         flash(str(exc), 'error')
         return redirect(url_for('settings', _anchor='spending'))

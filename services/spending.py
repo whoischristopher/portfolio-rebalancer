@@ -149,4 +149,24 @@ def summary(portfolio, on: date | None = None) -> dict | None:
         't2_tickers': [s.ticker for s in tagged],
         'problems': problems,
         'withdrawal': planned_withdrawal(portfolio),
+        'default_account_id': portfolio.withdrawal_account_id,
+        'equity_floor_pct': portfolio.equity_floor_pct if portfolio.equity_floor_pct is not None else 10.0,
+        **_history(portfolio, on),
+    }
+
+
+def _history(portfolio, on=None) -> dict:
+    """Withdrawals recorded so far: the last one, and whether a year has passed since."""
+    from models import Withdrawal
+    on = on or date.today()
+    rows = Withdrawal.query.filter_by(portfolio_id=portfolio.id).order_by(Withdrawal.date.desc(), Withdrawal.id.desc()).all()
+    last = rows[0] if rows else None
+    year_ago = [r for r in rows if (on - r.date).days < 365]
+    return {
+        'last_withdrawal': {'date': last.date, 'amount': last.amount,
+                            'account': last.account.name if last.account else None} if last else None,
+        'withdrawn_past_year': sum(r.amount for r in year_ago),
+        'withdrawal_due': last is None or (on - last.date).days >= 365,
+        'history': [{'date': r.date, 'amount': r.amount, 'account': r.account.name if r.account else '—'}
+                    for r in rows[:10]],
     }

@@ -246,7 +246,18 @@ security. Their asset classes don't change: ZSDB still counts toward Canadian bo
   tax decision (RRSP/RRIF withdrawals are income, LIRA withdrawals are restricted). The plan treats it as cash leaving
   that account: it raises the amount there and balances what stays. Once you've withdrawn it, *Withdrawn* takes it off
   the account's cash (refused while the cash isn't there yet).
-- Not yet: choosing the withdrawal account for you, and regular retirement withdrawals (phase 2).
+- **Where a withdrawal comes from** (inside the account you chose): equities (every class outside the T2 group) at or
+  above target are sold as usual. Below target, short-term (T2) holdings there are sold first. More than *Don't sell
+  equities … below target* (Settings, default 10%, relative: with a 60% target, below 54%) they aren't sold at all:
+  T2 first, then the rest of the group. If the account can't raise it without equities, or holds no T2, the plan
+  says so and plans as usual, so pick another account.
+- **Yearly prompt:** each withdrawal marked *Withdrawn* is recorded with its date. The prompt shows the last one and
+  the past 12 months' total; with none in a year, it says a withdrawal is due and pre-fills one year of spending. A
+  *Default account for withdrawals* (Settings) is pre-selected – your or your tax specialist's choice; the app
+  doesn't optimise it.
+- **Refilling T2:** a shortfall beyond the band is topped up from the rest of the group in registered accounts, or
+  from equities above their band.
+- **Dashboard:** years of spending covered by T1 (its target), T2, T3, the whole portfolio, and in total.
 
 ## How the rebalancer works
 The plan comes from an optimiser (mixed-integer program, solved with HiGHS via SciPy) that weighs all possible trades
