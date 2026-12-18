@@ -130,6 +130,35 @@
 </div>
 </form>
 
+<div class="card" id="groups">
+    <div class="card-head">
+        <div>
+            <h2>Asset class groups</h2>
+            <p class="card-sub">Optional. Give several classes one target – e.g. 11% for bonds as a whole – and let the plan choose between them.</p>
+        </div>
+        <a href="{{ url_for('edit_group') }}" class="btn btn-primary btn-sm">Add group</a>
+    </div>
+    {% for g in groups %}
+    <div class="table-wrap">
+    <table>
+        <thead><tr><th>{{ g.group.name }}: {{ '%g'|format(g.group.target_percentage) }}% of the portfolio</th>
+            <th class="text-right">
+                <a href="{{ url_for('edit_group', group_id=g.group.id) }}" class="btn btn-ghost btn-sm">Edit</a>
+                <form method="POST" action="{{ url_for('delete_group', group_id=g.group.id) }}" style="display: inline;">
+                    <button type="submit" class="btn btn-ghost btn-sm" onclick="return confirm('Delete this group? Its asset classes will have no target until you set them again.');">Delete</button></form>
+            </th></tr></thead>
+        <tbody>
+            <tr><td>Range</td><td>{% for m in g.group.members %}{{ m.asset_class.name }} {{ '%g'|format(m.min_percentage) }}–{{ '%g'|format(m.max_percentage) }}%{{ ', ' if not loop.last }}{% endfor %}</td></tr>
+            {% for type, tickers in g.orders %}
+            <tr><td>{{ type }} buys</td><td>{% if tickers %}{{ tickers|join(', then ') }}{% else %}<span class="badge badge-warn">nothing</span> no buying order for this account type{% endif %}</td></tr>
+            {% endfor %}
+            {% if g.caps %}<tr><td>Maximum for one security</td><td>{% for s in g.caps %}{{ s.ticker }} {{ '%g'|format(s.portfolio_cap_pct) }}%{{ ', ' if not loop.last }}{% endfor %}</td></tr>{% endif %}
+        </tbody>
+    </table>
+    </div>
+    {% endfor %}
+</div>
+
 <div class="card">
     <h2>Account Information</h2>
     <p>Email: {{ user.email }}</p>

@@ -93,6 +93,9 @@ class Portfolio(db.Model):
     security_preferences = db.relationship('SecurityPreference', back_populates='portfolio', lazy=True,
                                            cascade='all, delete-orphan')
 
+    allocation_groups = db.relationship('AllocationGroup', back_populates='portfolio', lazy=True,
+                                        cascade='all, delete-orphan')
+
     def __repr__(self):
         return f'<Portfolio {self.id} {self.name}>'
 
@@ -343,6 +346,59 @@ class AssetClass(db.Model):
 
     targets = db.relationship('Target', back_populates='asset_class', cascade='all, delete-orphan')
     allocations = db.relationship('SecurityAllocation', back_populates='asset_class', cascade='all, delete-orphan')
+    group_membership = db.relationship('AllocationGroupMember', back_populates='asset_class',
+                                       cascade='all, delete-orphan')
+
+
+# ---------- Asset class groups ---------- #
+class AllocationGroup(db.Model):
+    """Several asset classes sharing one target, e.g. Bonds 11% = Canadian + US bonds. The
+    member classes have no Target of their own. See services/groups.py."""
+    __tablename__ = 'allocation_groups'
+    __table_args__ = (db.UniqueConstraint('portfolio_id', 'name', name='uq_allocation_groups_portfolio_name'),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    portfolio_id = db.Column(db.Integer, db.ForeignKey('portfolios.id'), nullable=False, index=True)
+    name = db.Column(db.String(100), nullable=False)
+    target_percentage = db.Column(db.Float, nullable=False)
+
+    portfolio = db.relationship('Portfolio', back_populates='allocation_groups')
+    members = db.relationship('AllocationGroupMember', back_populates='group', cascade='all, delete-orphan',
+                              order_by='AllocationGroupMember.id')
+    preferences = db.relationship('GroupAccountPreference', back_populates='group', cascade='all, delete-orphan',
+                                  order_by='GroupAccountPreference.rank')
+
+
+class AllocationGroupMember(db.Model):
+    """A class in a group and the range it may move in, in % of the portfolio. The unique
+    asset_class_id is what keeps a class in one group only."""
+    __tablename__ = 'allocation_group_members'
+
+    id = db.Column(db.Integer, primary_key=True)
+    group_id = db.Column(db.Integer, db.ForeignKey('allocation_groups.id'), nullable=False, index=True)
+    asset_class_id = db.Column(db.Integer, db.ForeignKey('asset_classes.id'), nullable=False, unique=True)
+    min_percentage = db.Column(db.Float, nullable=False, default=0.0)
+    max_percentage = db.Column(db.Float, nullable=False)
+
+    group = db.relationship('AllocationGroup', back_populates='members')
+    asset_class = db.relationship('AssetClass', back_populates='group_membership')
+
+
+class GroupAccountPreference(db.Model):
+    """What to buy for a group in accounts of a type: rank 1 first, the next only when the
+    ones before it are at a limit or can't be bought."""
+    __tablename__ = 'group_account_preferences'
+    __table_args__ = (db.UniqueConstraint('group_id', 'account_type', 'security_id', name='uq_group_pref_security'),
+                      db.UniqueConstraint('group_id', 'account_type', 'rank', name='uq_group_pref_rank'))
+
+    id = db.Column(db.Integer, primary_key=True)
+    group_id = db.Column(db.Integer, db.ForeignKey('allocation_groups.id'), nullable=False, index=True)
+    account_type = db.Column(db.String(50), nullable=False)
+    rank = db.Column(db.Integer, nullable=False)
+    security_id = db.Column(db.Integer, db.ForeignKey('securities.id'), nullable=False)
+
+    group = db.relationship('AllocationGroup', back_populates='preferences')
+    security = db.relationship('Security', back_populates='group_preferences')
 
 
 # ---------- Security / SecurityPreference Models ---------- #
@@ -374,6 +430,9 @@ class Security(db.Model):
     # (e.g. $220k for a private equity fund held as its own broker account). The plan never
     # buys a holding past account_limit × Holding.broker_accounts. NULL = no limit.
     account_limit = db.Column(db.Float, nullable=True)
+    # Most of the whole portfolio this security may make up, in %. Buys stop there; growing
+    # past it never causes a sale. NULL = no cap.
+    portfolio_cap_pct = db.Column(db.Float, nullable=True)
     # Gradual migration: this security is being phased out in favour of replaced_by (same
     # portfolio and asset class) – the DEFAULT replacement; account_replacements override
     # it per account (a different security, or "keep it here"). Where it's being replaced
@@ -401,6 +460,8 @@ class Security(db.Model):
     # Hybrid product: the asset classes it's spread over (empty = all in asset_class).
     allocations = db.relationship('SecurityAllocation', back_populates='security', cascade='all, delete-orphan',
                                   order_by='SecurityAllocation.percentage.desc()')
+    group_preferences = db.relationship('GroupAccountPreference', back_populates='security',
+                                        cascade='all, delete-orphan')
     account_replacements = db.relationship('SecurityReplacement', foreign_keys='SecurityReplacement.security_id',
                                            back_populates='security', cascade='all, delete-orphan')
 

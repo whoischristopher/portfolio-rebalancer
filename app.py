@@ -31,7 +31,8 @@ app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 db.init_app(app)
 
 from models import User, Portfolio, Account, Holding, Security, SecurityPreference, BOOK_VALUE_STALE_DAYS
-from models import BUY_OPEN, BUY_STATUSES, SecurityAllocation
+from models import BUY_OPEN, BUY_STATUSES, AllocationGroup, AllocationGroupMember, GroupAccountPreference
+from models import SecurityAllocation
 from models import Target, AssetClass, ExchangeRate, RebalanceTransaction, PendingRedemption
 import migrations
 from auth import auth_bp, init_oauth
@@ -50,6 +51,8 @@ from services.entry import (
     parse_holding_rows, registered_flag, resolve_security, save_holding_rows, find_security, suggest_currency,
     upsert_holding,
 )
+from services.groups import (account_type_key, group_warnings, grouped_class_ids, groups_of, planning_rows, save_group,
+                             single_targets, total_target, types_to_show)
 from services.price_review import apply_review, describe, due_items, max_age_days
 from services.fx import BocRateError, boc_rate, convert_to_base
 
@@ -190,8 +193,7 @@ def setup_status(P):
     checklist and the quick-start wizard."""
     accounts = Account.query.filter_by(portfolio_id=P.id).all()
     holdings = [h for a in accounts for h in a.holdings]
-    targets = Target.query.filter_by(portfolio_id=P.id).all()
-    total_target = sum(t.target_percentage for t in targets)
+    total = total_target(P)
     unpriced = sorted({h.security.ticker for h in holdings if not (h.security and h.security.last_price)})
     steps = [
         {'key': 'accounts', 'label': 'Add your accounts', 'done': bool(accounts),
@@ -201,8 +203,8 @@ def setup_status(P):
          'detail': f'{len(holdings)} holding{"s" if len(holdings) != 1 else ""}'},
         {'key': 'prices', 'label': 'Price every security', 'done': bool(holdings) and not unpriced,
          'detail': ('Missing: ' + ', '.join(unpriced[:6])) if unpriced else 'All priced'},
-        {'key': 'targets', 'label': 'Set target allocation', 'done': bool(targets) and abs(total_target - 100) < 0.01,
-         'detail': f'Targets add up to {total_target:g}%'},
+        {'key': 'targets', 'label': 'Set target allocation', 'done': abs(total - 100) < 0.01,
+         'detail': f'Targets add up to {total:g}%'},
     ]
     return {'steps': steps, 'complete': all(s['done'] for s in steps),
             'done_count': sum(s['done'] for s in steps)}
@@ -223,24 +225,19 @@ def index():
 def dashboard():
     P = current_portfolio()
     accounts = _p_accounts()
-    targets = Target.query.filter_by(portfolio_id=P.id).all()
     exchange_rates = get_exchange_rates(P)
     allocation, allocation_pct, total_value = calculate_portfolio_allocation(P, exchange_rates)
     return render_template(
         'dashboard.html',
         user=current_user,
         accounts=accounts,
-        targets=targets,
         total_value=total_value,
         allocation=allocation,
         allocation_pct=allocation_pct,
         exchange_rates=exchange_rates,
         base_currency=P.base_currency,
         status=setup_status(P),
-        allocation_rows=sorted([
-            {'name': t.asset_class.name, 'current': allocation_pct.get(t.asset_class_id, 0.0),
-             'target': t.target_percentage, 'value': allocation.get(t.asset_class_id, 0.0)}
-            for t in targets], key=lambda r: -r['target']),
+        allocation_rows=sorted(planning_rows(P, allocation, allocation_pct), key=lambda r: -r['target']),
         band=P.balanced_threshold if P.balanced_threshold is not None else 0.5,
         plan=_plan_summary(),
     )
@@ -705,10 +702,11 @@ def setup_targets():
     P = current_portfolio()
     if request.method == 'POST':
         existing = {t.asset_class_id: t for t in Target.query.filter_by(portfolio_id=P.id).all()}
+        grouped = grouped_class_ids(P)            # their target is the group's (Settings)
         try:
             for ac in _p_asset_classes():
                 raw = request.form.get(f't_{ac.id}')
-                if raw is None:
+                if raw is None or ac.id in grouped:
                     continue
                 pct = parse_amount(raw, f'Target for {ac.name}', minimum=0)
                 t = existing.get(ac.id)
@@ -725,6 +723,8 @@ def setup_targets():
                     continue
                 from services.entry import find_or_create_asset_class
                 ac = find_or_create_asset_class(P, name)
+                if ac.id in grouped:
+                    raise EntryError(f'{ac.name} is part of a group, which has the target. Change it in Settings.')
                 pct = parse_amount(raw, f'Target for {ac.name}', minimum=0) or 0.0
                 t = Target.query.filter_by(portfolio_id=P.id, asset_class_id=ac.id).first()
                 if t:
@@ -737,7 +737,7 @@ def setup_targets():
             db.session.rollback()
             flash(str(exc), 'error')
             return redirect(url_for('setup_targets'))
-        total = sum(t.target_percentage for t in Target.query.filter_by(portfolio_id=P.id).all())
+        total = total_target(P)
         if abs(total - 100) > 0.01:
             flash(f'Targets saved, but they add up to {total:g}% – they need to total 100% before you rebalance.',
                   'warning')
@@ -750,9 +750,10 @@ def setup_targets():
     rows = [{'ac': ac, 'current': alloc_pct.get(ac.id, 0.0), 'target': targets.get(ac.id),
              'n_securities': len({s.id for s in ac.securities if not s.is_hybrid}
                                  | {a.security_id for a in ac.allocations})}
-            for ac in _p_asset_classes()]
+            for ac in _p_asset_classes() if ac.id not in grouped_class_ids(P)]
     rows.sort(key=lambda r: -r['current'])
-    return render_template('setup_targets.html', step='targets', rows=rows, total_value=total_value,
+    return render_template('setup_targets.html', step='targets', rows=rows,
+                           groups=[r for r in planning_rows(P, None, alloc_pct) if r['group_id']], total_value=total_value,
                            base_currency=P.base_currency, status=setup_status(P))
 
 
@@ -803,12 +804,22 @@ def _sheet_name(user, ticker):
 @app.route('/targets')
 @login_required
 def targets():
+    P = current_portfolio()
+    grouped = grouped_class_ids(P)
     return render_template(
         'targets.html',
-        targets=Target.query.filter_by(portfolio_id=current_portfolio().id).all(),
+        targets=single_targets(P),
+        groups=[r for r in planning_rows(P) if r['group_id']],
+        total=total_target(P),
         accounts=_p_accounts(),
-        asset_classes=_p_asset_classes(),
+        asset_classes=[ac for ac in _p_asset_classes() if ac.id not in grouped],
     )
+
+
+def _grouped_class_refused():
+    db.session.rollback()
+    flash('That asset class is part of a group, which has the target. Change it in Settings, Asset class groups.', 'error')
+    return redirect(url_for('targets'))
 
 
 @app.route('/targets/update', methods=['POST'])
@@ -831,6 +842,8 @@ def update_targets():
             asset_class_id = ac.id
         else:
             asset_class_id = _get(AssetClass, asset_class_id).id
+        if asset_class_id in grouped_class_ids(P):
+            return _grouped_class_refused()
         db.session.add(Target(
             user_id=current_user.id,
             portfolio_id=P.id,
@@ -841,7 +854,10 @@ def update_targets():
         flash('Target added successfully!', 'success')
     elif action == 'update':
         target = _get(Target, request.form.get('target_id'))
-        target.asset_class_id = _get(AssetClass, request.form.get('asset_class_id')).id
+        ac_id = _get(AssetClass, request.form.get('asset_class_id')).id
+        if ac_id in grouped_class_ids(P):
+            return _grouped_class_refused()
+        target.asset_class_id = ac_id
         target.target_percentage = float(request.form.get('percentage', 0))
         db.session.commit()
         flash('Target updated successfully!', 'success')
@@ -922,6 +938,7 @@ def add_security():
                 is_illiquid=request.form.get('is_illiquid') == 'on',
                 is_managed=request.form.get('is_managed') == 'on',
                 account_limit=_account_limit_from_form(),
+                portfolio_cap_pct=_cap_from_form(),
                 buy_status=_buy_status_from_form(BUY_OPEN),
             )
             db.session.add(sec)
@@ -947,6 +964,15 @@ def _account_limit_from_form():
     except ValueError:
         return None
     return v if v > 0 else None
+
+
+def _cap_from_form():
+    """Maximum share of the portfolio from the security form: 0–100 %, or None for no cap."""
+    try:
+        v = float((request.form.get('portfolio_cap_pct') or '').replace('%', '').strip())
+    except ValueError:
+        return None
+    return v if 0 <= v <= 100 else None
 
 
 def _buy_status_from_form(current):
@@ -1004,7 +1030,8 @@ def _mix_warnings(security):
     """A slice without a target counts as a 0% target, which holds back buying – say so now."""
     if not security.is_hybrid:
         return []
-    targeted = {t.asset_class_id for t in Target.query.filter_by(portfolio_id=security.portfolio_id).all()}
+    targeted = ({t.asset_class_id for t in Target.query.filter_by(portfolio_id=security.portfolio_id).all()}
+                | grouped_class_ids(security.portfolio))
     missing = [a.asset_class.name for a in security.allocations if a.asset_class_id not in targeted]
     if not missing:
         return []
@@ -1065,6 +1092,8 @@ def edit_security(security_id):
         security.is_illiquid = request.form.get('is_illiquid') == 'on'
         security.is_managed = request.form.get('is_managed') == 'on'
         security.account_limit = _account_limit_from_form()
+        if 'portfolio_cap_pct' in request.form:
+            security.portfolio_cap_pct = _cap_from_form()
         security.buy_status = _buy_status_from_form(security.buy_status)
         price = float(request.form.get('price') or 0)
         # The form always posts the price it showed (4 decimals): only a different one is a
@@ -1332,16 +1361,16 @@ def rebalance():
             'sec_ccy': sec_ccy,
         }
 
-    targets = Target.query.filter_by(portfolio_id=P.id).all()
     comparison_data = sorted([
         {
-            'asset_class_name': t.asset_class.name,
-            'current_value': allocation_by_id.get(t.asset_class_id, 0),
-            'current_pct': allocation_pct_by_id.get(t.asset_class_id, 0),
-            'target_pct': t.target_percentage,
-            'difference': allocation_pct_by_id.get(t.asset_class_id, 0) - t.target_percentage,
+            'asset_class_name': r['name'],
+            'current_value': r['value'],
+            'current_pct': r['current'],
+            'target_pct': r['target'],
+            'difference': r['current'] - r['target'],
+            'members': r['members'],
         }
-        for t in targets
+        for r in planning_rows(P, allocation_by_id, allocation_pct_by_id)
     ], key=lambda x: x['current_pct'], reverse=True)
     return render_template(
         'rebalance.html',
@@ -1730,7 +1759,88 @@ def settings():
     others = Portfolio.query.filter(Portfolio.user_id == current_user.id, Portfolio.id != P.id) \
                             .order_by(Portfolio.id).all()
     return render_template('settings.html', user=current_user, portfolio=P, other_portfolios=others,
-                           manual_price_max_days=max_age_days(P))
+                           manual_price_max_days=max_age_days(P), groups=_group_summaries(P))
+
+
+def _group_summaries(P):
+    """What the Settings card shows for each group."""
+    out = []
+    for grp in groups_of(P):
+        orders = {}
+        for pref in grp.preferences:
+            orders.setdefault(pref.account_type, []).append(pref.security.ticker)
+        ids = {m.asset_class_id for m in grp.members}
+        out.append({'group': grp, 'orders': [(t, orders.get(t, [])) for t in types_to_show(P, grp)],
+                    'caps': [s for s in _p_securities()
+                             if s.portfolio_cap_pct is not None and set(s.class_weights) <= ids]})
+    return out
+
+
+@app.route('/settings/groups/new', methods=['GET', 'POST'])
+@app.route('/settings/groups/<int:group_id>', methods=['GET', 'POST'])
+@login_required
+def edit_group(group_id=None):
+    P = current_portfolio()
+    grp = _get(AllocationGroup, group_id) if group_id else None
+    if request.method == 'POST':
+        try:
+            grp, left = save_group(P, request.form, grp)
+            db.session.commit()
+        except EntryError as exc:
+            db.session.rollback()
+            flash(f'Nothing was saved. {exc}', 'error')
+            # Show what was typed again, so one mistake doesn't mean starting over
+            grp = _get(AllocationGroup, group_id) if group_id else None
+            return _group_form(P, grp, request.form), 400
+        flash(f'Group {grp.name} saved.', 'success')
+        if left:
+            flash(f'{", ".join(left)} left the group and {"have" if len(left) > 1 else "has"} no target now. '
+                  'Set one on the Targets page.', 'warning')
+        for w in group_warnings(P, grp):
+            flash(w, 'warning')
+        return redirect(url_for('settings', _anchor='groups'))
+    return _group_form(P, grp)
+
+
+def _group_form(P, grp, form=None):
+    _, pct, _ = calculate_portfolio_allocation(P, get_exchange_rates(P))
+    members = {m.asset_class_id: m for m in grp.members} if grp else {}
+    elsewhere = {m.asset_class_id: o.name for o in groups_of(P) if o is not grp for m in o.members}
+    targets = {t.asset_class_id: t.target_percentage for t in single_targets(P)}
+    num = lambda v: '' if v is None else f'{v:g}'  # noqa: E731
+    classes = []
+    for ac in _p_asset_classes():
+        m = members.get(ac.id)
+        classes.append({
+            'ac': ac, 'current': pct.get(ac.id, 0.0), 'target': targets.get(ac.id), 'elsewhere': elsewhere.get(ac.id),
+            'on': form.get(f'member_{ac.id}') == 'on' if form else m is not None,
+            'min': form.get(f'min_{ac.id}', '') if form else num(m and m.min_percentage),
+            'max': form.get(f'max_{ac.id}', '') if form else num(m and m.max_percentage)})
+    saved = {}
+    for pref in (grp.preferences if grp else []):
+        saved.setdefault(pref.account_type, []).append(str(pref.security_id))
+    orders = []
+    for t in types_to_show(P, grp):
+        chosen = form.getlist(f'order_{t}') if form else saved.get(t, [])
+        n = max(3, len([c for c in chosen if c]) + 1)
+        orders.append({'type': t, 'chosen': (chosen + [''] * n)[:n],
+                       'accounts': [a.name for a in _p_accounts() if account_type_key(a) == t]})
+    securities = [s for s in _p_securities() if not s.is_hybrid and s.asset_class is not None]
+    caps = {s.id: form.get(f'cap_{s.id}', '') if form else num(s.portfolio_cap_pct) for s in securities}
+    return render_template('edit_group.html', group=grp, classes=classes, orders=orders, securities=securities, caps=caps,
+                           name=form.get('name', '') if form else (grp.name if grp else ''),
+                           target=form.get('target', '') if form else (num(grp.target_percentage) if grp else ''))
+
+
+@app.route('/settings/groups/<int:group_id>/delete', methods=['POST'])
+@login_required
+def delete_group(group_id):
+    grp = _get(AllocationGroup, group_id)
+    name, classes = grp.name, ', '.join(m.asset_class.name for m in grp.members)
+    db.session.delete(grp)
+    db.session.commit()
+    flash(f'Group {name} deleted. {classes} have no target now – set them here before you generate a plan.', 'warning')
+    return redirect(url_for('targets'))
 
 
 @app.route('/settings/update', methods=['POST'])
@@ -1856,7 +1966,7 @@ def _copy_setup(src, dst):
             price_updated_at=sec.price_updated_at, buy_status=sec.buy_status,
             allocations=[SecurityAllocation(asset_class_id=ac_map[a.asset_class_id].id, percentage=a.percentage)
                          for a in sec.allocations],
-            account_limit=sec.account_limit, migration_sl_link=sec.migration_sl_link)
+            account_limit=sec.account_limit, portfolio_cap_pct=sec.portfolio_cap_pct, migration_sl_link=sec.migration_sl_link)
         db.session.add(sec_map[sec.id])
     db.session.flush()
     # Default replacements point at the copies, never across portfolios. Per-account
@@ -1867,6 +1977,13 @@ def _copy_setup(src, dst):
     for t in src.targets:
         db.session.add(Target(user_id=dst.user_id, portfolio_id=dst.id,
                               asset_class_id=ac_map[t.asset_class_id].id, target_percentage=t.target_percentage))
+    for grp in src.allocation_groups:             # buying orders are by account type, so they carry over
+        db.session.add(AllocationGroup(
+            portfolio_id=dst.id, name=grp.name, target_percentage=grp.target_percentage,
+            members=[AllocationGroupMember(asset_class_id=ac_map[m.asset_class_id].id, min_percentage=m.min_percentage,
+                                           max_percentage=m.max_percentage) for m in grp.members],
+            preferences=[GroupAccountPreference(account_type=x.account_type, rank=x.rank,
+                                                security_id=sec_map[x.security_id].id) for x in grp.preferences]))
 
 
 @app.route('/portfolios/<int:portfolio_id>/switch', methods=['POST'])

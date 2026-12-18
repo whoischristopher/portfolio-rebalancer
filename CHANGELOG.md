@@ -6,6 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Asset class groups.** Settings, *Asset class groups*: give several classes one target (e.g. Bonds 11% = Canadian
+  5–11% + US 0–4%) and let the plan decide the split from which accounts have cash. Drift inside the group never causes
+  a trade.
+  - *What to buy in each account type*: an ordered list per type (e.g. RRSP: BIV, then ZAG). The next choice is used
+    only when the ones before it are at a limit or can't be bought; this wins over topping up an existing position.
+  - A class past its maximum takes no new money but isn't sold; a class under its minimum gets the group's new money
+    first. Neither causes a trade by itself.
+  - Over target, registered accounts sell before non-registered ones, except non-registered holdings at a loss, which
+    still go first.
+  - A group that isn't over target is sold only as a **last resort**: when another class is outside its band and can't
+    be fixed otherwise, holdings are sold in one account to make room and rebought in another.
+  - Plan notes give the reason for each group buy, and say why cash was left when no choice is available.
+  - Dashboard, Targets, Quick start, the plan and portfolio copies count groups. Automatic phase-outs follow the group's
+    buying order. Plans need targets totalling 100% when a group exists.
+- **Maximum share of the portfolio per security** (group page, or Add/Edit security): buys stop there, across all
+  accounts; growing past it never causes a sale.
+
+Without groups or maximums, the optimiser is given exactly the same problem as before.
+
+> **Upgrading:** three tables and a column (`securities.portfolio_cap_pct`) are added on startup. Saving a group
+> replaces its classes' own targets; deleting it leaves them without one, to be set again on the Targets page.
+
 ### Fixed
 - Add/Edit security no longer insists on a single asset class when a split across several is entered. The field is
   switched off while there's a split, and still required for a normal security.

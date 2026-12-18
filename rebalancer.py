@@ -25,12 +25,13 @@ from sqlalchemy import and_, or_
 
 from extensions import db
 from models import (BUY_CLOSED, BUY_EXISTING, Account, AssetClass, Holding, PendingRedemption, RebalanceTransaction,
-                    Security, SecurityPreference, Target)
+                    Security, SecurityPreference)
 from services.fx import convert_to_base, get_exchange_rates
 from dataclasses import replace
 
-from services.optimizer import (AccountIn, HoldingLimit, PositionIn, Problem, SecurityIn, loss_switch_candidates,
-                                solve)
+from services.groups import account_type_key, buying_orders, grouped_class_ids, optimizer_groups, single_targets, total_target
+from services.optimizer import (AccountIn, HoldingLimit, PositionIn, Problem, SecurityIn, apply_groups,
+                                loss_switch_candidates, solve)
 from services.prices import normalize_ticker
 
 log = logging.getLogger(__name__)
@@ -80,8 +81,9 @@ def build_problem(portfolio, exchange_rates, allow_taxable_sells: bool) -> tuple
     base = portfolio.base_currency or "CAD"
     notes: list[str] = []
     accounts = Account.query.filter_by(portfolio_id=portfolio.id).all()
-    targets = Target.query.filter_by(portfolio_id=portfolio.id).all()
-    class_ids = {t.asset_class_id for t in targets}
+    targets = single_targets(portfolio)
+    grouped = grouped_class_ids(portfolio)
+    class_ids = {t.asset_class_id for t in targets} | grouped
 
     # One price per security (Security.last_price); a held copy is the fallback.
     holding_price = {}
@@ -112,6 +114,7 @@ def build_problem(portfolio, exchange_rates, allow_taxable_sells: bool) -> tuple
     # ignored, since every $ put into the hybrid adds to them.
     no_target = {k for s in sec_in for k in s.exposure} - class_ids
     class_names = {t.asset_class_id: t.asset_class.name for t in targets}
+    class_names.update({k: db.session.get(AssetClass, k).name for k in grouped})
     for k in sorted(no_target):
         class_names[k] = db.session.get(AssetClass, k).name
         parts = ", ".join(f"{s.exposure[k] * 100:g}% of {s.ticker}" for s in sec_in if k in s.exposure)
@@ -175,7 +178,8 @@ def build_problem(portfolio, exchange_rates, allow_taxable_sells: bool) -> tuple
         fractional_final=bool(portfolio.precision_rebalancing),
         base_currency=portfolio.base_currency or 'CAD',
     )
-    return problem, notes
+    groups, caps, group_notes = optimizer_groups(portfolio, accounts)
+    return apply_groups(problem, groups, caps), notes + group_notes
 
 
 def _holding_limits(accounts, securities, base, exchange_rates) -> dict:
@@ -210,7 +214,8 @@ def replacement_map(portfolio, security, accounts, securities, levels=None, pref
       lowest priority level there (Restricted-to → 0, Prioritized P1/P2/P3 → 0/1/2,
       unlisted → 3, no preference → 0), then one whose preference names this account
       (more specific than "unrestricted"), then the most already held in that account,
-      then in the portfolio, then by ticker.
+      then in the portfolio, then by ticker. In an asset class group, the group's buying
+      order for that account decides instead (so it may be another class of the group).
     *problem* says why an explicit choice can't be used this time (unpriced, other class,
     restricted there) or that automatic found nothing; accounts not phased out are left out.
     priced_ids, if given, limits replacements to securities that can be bought this time.
@@ -227,6 +232,7 @@ def replacement_map(portfolio, security, accounts, securities, levels=None, pref
             held_in[(acc.id, h.security_id)] = held_in.get((acc.id, h.security_id), 0.0) + v
             held_all[h.security_id] = held_all.get(h.security_id, 0.0) + v
     klass = security.asset_class.name if security.asset_class else "asset class"
+    group, orders = buying_orders(portfolio).get(security.asset_class_id, (None, {}))
 
     def names_account(sec, acc_id):
         pref = prefs.get(sec.id)
@@ -256,7 +262,14 @@ def replacement_map(portfolio, security, accounts, securities, levels=None, pref
             elif (acc.id, new.id) not in levels:
                 problem = (f"{new.ticker} is closed to new positions" if new.buy_status in (BUY_EXISTING, BUY_CLOSED)
                            else f"{new.ticker} isn't allowed there (Securities → restrictions)")
+            elif group is not None and new not in orders.get(account_type_key(acc), []):
+                problem = f"{new.ticker} isn't on {group.name}'s buying order for {account_type_key(acc)} accounts"
             out[acc.id] = (new, problem)
+        elif group is not None and (auto_only or security.phase_out_auto):
+            new = next((s for s in orders.get(account_type_key(acc), [])
+                        if s.id != security.id and not s.is_phasing_out and (acc.id, s.id) in levels
+                        and (priced_ids is None or s.id in priced_ids)), None)
+            out[acc.id] = (new, None if new else f"nothing else on {group.name}'s buying order can be bought there")
         elif auto_only or security.phase_out_auto:
             cands = [s for s in securities
                      if s.id != security.id and s.asset_class_id == security.asset_class_id
@@ -400,7 +413,9 @@ def _summarise(result, problem) -> dict:
             {"name": names[k], "before": round(result.drift_before[k], 2),
              "after": round(result.drift_after[k], 2), "target": problem.targets[k],
              "effective_target": round(result.effective_targets[k], 2),
-             "out_of_band": k in result.out_of_band}
+             "out_of_band": k in result.out_of_band,
+             "members": [{f: (round(v, 2) if isinstance(v, float) else v) for f, v in m.items()}
+                         for m in result.group_split.get(k, [])]}
             for k in sorted(problem.targets, key=lambda k: -problem.targets[k])
         ],
         "trades": len(result.trades),
@@ -450,6 +465,10 @@ def redemption_options(portfolio, result, problem, exchange_rates) -> list:
     pending = {}
     for r in PendingRedemption.query.filter_by(portfolio_id=portfolio.id, status="pending").all():
         pending[(r.account_id, r.security_id)] = pending.get((r.account_id, r.security_id), 0.0) + r.quantity
+    def weight(sec, k):
+        """Share of *sec* in class – or group – *k*."""
+        return sum(w for c, w in sec.class_weights.items() if problem.group_of.get(c, c) == k)
+
     out = []
     taken: dict[tuple[int, int], float] = {}                    # units suggested so far
     for k, amount in result.redemptions.items():
@@ -457,13 +476,13 @@ def redemption_options(portfolio, result, problem, exchange_rates) -> list:
 
         def effect(sec):
             """How far $1 redeemed from it goes toward *amount*."""
-            return 1.0 if t >= 1 else (sec.class_weights.get(k, 0.0) - t) / (1 - t)
+            return 1.0 if t >= 1 else (weight(sec, k) - t) / (1 - t)
 
         holdings, left = [], amount
         for acc in Account.query.filter_by(portfolio_id=portfolio.id).all():
             for h in acc.holdings:
                 sec = h.security
-                if not sec.class_weights.get(k) or not sec.is_illiquid:
+                if not weight(sec, k) or not sec.is_illiquid:
                     continue
                 price = sec.last_price or h.price
                 already = taken.get((acc.id, sec.id), 0.0)
@@ -514,6 +533,8 @@ def generate_plan(portfolio, taxable_override: str | None = None, loss_switch: b
     problem, notes = build_problem(portfolio, fx, allow_taxable_sells=(mode == "allow"))
     if not problem.targets:
         raise ValueError("No targets defined – set asset-class targets first.")
+    if problem.groups and abs(total_target(portfolio) - 100) > 0.01:
+        raise ValueError(f"Targets add up to {total_target(portfolio):g}% (groups included) – they need to total 100%.")
     min_pct = portfolio.loss_switch_min_pct if portfolio.loss_switch_min_pct is not None else 20.0
     candidates = loss_switch_candidates(problem, min_pct)
     switch_set = {(c["account_id"], c["security_id"]) for c in candidates}
