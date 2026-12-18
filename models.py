@@ -97,6 +97,9 @@ class Portfolio(db.Model):
     short_term_years = db.Column(db.Float)            # T2: years of spending in short-term-tagged securities
     # A withdrawal to fund external cash, planned until marked done: JSON {"account_id", "amount" (base)}.
     planned_withdrawal = db.Column(db.Text)
+    withdrawal_account_id = db.Column(db.Integer, nullable=True)        # default account (plain id: no FK cycle)
+    # Withdrawals don't sell equities more than this % (relative to their target) below target.
+    equity_floor_pct = db.Column(db.Float, default=10.0)
 
     @property
     def fx_tiers(self) -> list:
@@ -485,6 +488,19 @@ class GroupAccountPreference(db.Model):
 
     group = db.relationship('AllocationGroup', back_populates='preferences')
     security = db.relationship('Security', back_populates='group_preferences')
+
+
+class Withdrawal(db.Model):
+    """A withdrawal to fund external cash (spending tiers), recorded when marked done."""
+    __tablename__ = 'withdrawals'
+
+    id = db.Column(db.Integer, primary_key=True)
+    portfolio_id = db.Column(db.Integer, db.ForeignKey('portfolios.id'), nullable=False, index=True)
+    account_id = db.Column(db.Integer, db.ForeignKey('accounts.id', ondelete='SET NULL'), nullable=True)
+    amount = db.Column(db.Float, nullable=False)          # base currency
+    date = db.Column(db.Date, nullable=False)
+
+    account = db.relationship('Account')
 
 
 class PlanOverride(db.Model):

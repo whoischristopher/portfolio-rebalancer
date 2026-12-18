@@ -57,6 +57,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - *Withdrawal prompt*: from the withdrawals start date, the Rebalance page asks whether to withdraw from the portfolio
     to fund external cash. You choose the amount and the account; the plan raises it there, and *Withdrawn* takes it off
     the cash.
+- **Retirement withdrawals** (spending tiers, phase 2). Inside the account you choose, a withdrawal sells equities
+  only when they're at or above target; below it, short-term (T2) holdings go first, and equities more than a set %
+  (default 10%, relative to target) below it aren't sold. Withdrawals marked done are recorded: the prompt shows the
+  last one, says when a year has passed and pre-fills a year of spending, from a default account set in Settings. The
+  Dashboard shows years of spending covered by T1, T2, T3 and in total.
 - **Cash in both currencies per account** (Holdings page): a balance in the account's currency and one in the other
   (USD for a CAD account). With a conversion fee set, the plan spends a currency's cash on buys in it first and only
   converts – and charges the fee on – the shortfall; sale proceeds can stay in their currency. Recording a trade moves
@@ -70,9 +75,9 @@ Without groups, maximums, buying orders, a conversion fee or spending tiers, the
   are dropped; a note on the Buying order card lists what was done, including any security that was allowed in only
   some accounts of a type (a buying order is per account type, so it's now allowed in all of them).
 
-> **Upgrading:** five tables and sixteen columns (`securities.portfolio_cap_pct`, `portfolios.buying_order_notice`,
+> **Upgrading:** six tables and eighteen columns (`securities.portfolio_cap_pct`, `portfolios.buying_order_notice`,
 > `portfolios.fx_fee_tiers`, `pending_redemptions.reinvest`, `rebalance_transactions.awaiting_redemption`,
-> `allocation_group_members.min_years`, `securities.short_term`, `accounts.cash_alt`, and eight spending-tier columns on `portfolios`) are
+> `allocation_group_members.min_years`, `securities.short_term`, `accounts.cash_alt`, and ten spending-tier columns on `portfolios`) are
 > added on startup. A minimum in years set on a group class during testing becomes T2 years plus a Short-term tag on
 > that class's securities. Redemptions
 > already pending are set to reinvest, and Securities-page restrictions are converted into buying orders (check

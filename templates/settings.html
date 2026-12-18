@@ -244,6 +244,17 @@
             <div class="form-group"><label for="short_term_years">T2 short-term (years of spending)</label>
                 <input type="text" inputmode="decimal" class="pct-input" id="short_term_years" name="short_term_years" value="{{ '%g'|format(portfolio.short_term_years) if portfolio.short_term_years else '' }}"></div>
         </div>
+        <div class="form-row" style="display: flex; flex-wrap: wrap; gap: 1rem;">
+            <div class="form-group"><label for="withdrawal_account_id">Default account for withdrawals</label>
+                <select id="withdrawal_account_id" name="withdrawal_account_id">
+                    <option value="">Choose each time</option>
+                    {% for a in portfolio.accounts %}<option value="{{ a.id }}" {{ 'selected' if a.id == portfolio.withdrawal_account_id }}>{{ a.name }}</option>{% endfor %}
+                </select>
+                <small class="help">Your choice (or your tax specialist's): the app doesn't optimise which account to draw from.</small></div>
+            <div class="form-group"><label for="equity_floor_pct">Don't sell equities for a withdrawal more than (% below target)</label>
+                <input type="text" inputmode="decimal" class="pct-input" id="equity_floor_pct" name="equity_floor_pct" value="{{ '%g'|format(portfolio.equity_floor_pct if portfolio.equity_floor_pct is not none else 10) }}">
+                <small class="help">Relative to target: with 60% equities and 10%, below 54%. Between that and target, short-term (T2) holdings are sold first.</small></div>
+        </div>
         <button type="submit" class="btn btn-primary btn-sm">Save spending tiers</button>
     </form>
     {% if spending %}

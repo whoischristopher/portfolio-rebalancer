@@ -93,14 +93,17 @@
     <p><strong>Do you need to withdraw from the portfolio to fund external cash?</strong>
         {% if spending.external_target %}Your target outside the portfolio is {{ spending.external_target|money(none, 0) }} ({{ '%g'|format(spending.external_years) }} years × {{ spending.need|money(none, 0) }}). {% endif %}
         The app can't see that cash, so enter what you need to top it up.</p>
+    <p class="small">{% if spending.last_withdrawal %}Last withdrawal: {{ spending.last_withdrawal.amount|money(none, 0) }} on {{ spending.last_withdrawal.date }}{% if spending.last_withdrawal.account %} from {{ spending.last_withdrawal.account }}{% endif %}; {{ spending.withdrawn_past_year|money(none, 0) }} in the past 12 months.{% else %}No withdrawal recorded yet.{% endif %}
+        {% if spending.withdrawal_due %}<strong>A year's withdrawal is due</strong> – pre-filled with one year of spending ({{ spending.need|money(none, 0) }}).{% endif %}</p>
     <form method="POST" action="{{ url_for('set_withdrawal') }}" style="display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center;">
-        <input type="text" inputmode="decimal" name="amount" placeholder="Amount ({{ base_currency }})" aria-label="Amount to withdraw" style="width: 10rem;">
+        <input type="text" inputmode="decimal" name="amount" placeholder="Amount ({{ base_currency }})" aria-label="Amount to withdraw" style="width: 10rem;"
+               value="{{ '%.0f'|format(spending.need) if spending.withdrawal_due else '' }}">
         <select name="account_id" aria-label="Account to withdraw from">
-            {% for a in accounts %}<option value="{{ a.id }}">{{ a.name }}{{ ' (registered: the withdrawal is taxable income)' if a.is_registered and a.account_type not in ('TFSA', 'FHSA') else '' }}</option>{% endfor %}
+            {% for a in accounts %}<option value="{{ a.id }}" {{ 'selected' if a.id == spending.default_account_id }}>{{ a.name }}{{ ' (registered: the withdrawal is taxable income)' if a.is_registered and a.account_type not in ('TFSA', 'FHSA') else '' }}</option>{% endfor %}
         </select>
         <button type="submit" class="btn btn-sm">Plan the withdrawal</button>
     </form>
-    <p class="small" style="color: var(--muted); margin-top: 0.5rem;">You choose the account: which one to draw from is a tax decision (RRSP/RRIF withdrawals are income, LIRA withdrawals are restricted, non-registered sales may realise gains).</p>
+    <p class="small" style="color: var(--muted); margin-top: 0.5rem;">You choose the account: which one to draw from is a tax decision (RRSP/RRIF withdrawals are income, LIRA withdrawals are restricted, non-registered sales may realise gains). Inside it, equities are sold if they're at or above target; otherwise short-term (T2) holdings go first, and equities more than {{ '%g'|format(spending.equity_floor_pct) }}% below target aren't sold.</p>
     {% endif %}
 </div>
 {% endif %}

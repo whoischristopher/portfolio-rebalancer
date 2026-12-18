@@ -72,6 +72,8 @@ ADDED_COLUMNS = [
     ('portfolios', 'short_term_years', 'FLOAT'),
     ('securities', 'short_term', 'BOOLEAN DEFAULT FALSE'),
     ('accounts', 'cash_alt', 'FLOAT DEFAULT 0'),
+    ('portfolios', 'withdrawal_account_id', 'INTEGER'),
+    ('portfolios', 'equity_floor_pct', 'FLOAT DEFAULT 10'),
     # Earmarked redemption proceeds
     ('pending_redemptions', 'reinvest', 'BOOLEAN DEFAULT TRUE'),
     ('rebalance_transactions', 'awaiting_redemption', 'BOOLEAN DEFAULT FALSE'),

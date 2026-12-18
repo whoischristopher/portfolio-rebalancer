@@ -235,6 +235,12 @@ class Problem:
     # Opt-in: sell a group member class past its maximum down to it, in registered accounts
     # (or at a loss), and rebuy within the group.
     trim_over_max: bool = False
+    # Spending-tier withdrawals (rebalancer._withdrawal_rules): (account_id, security_id) pairs
+    # that may be sold although their group isn't over target (short-term holdings raising a
+    # withdrawal), pairs that may not be sold at all, and an extra per-$ cost on selling some.
+    sell_anyway: set = field(default_factory=set)
+    no_sell: set = field(default_factory=set)
+    sell_penalty: dict = field(default_factory=dict)
     allow_taxable_sells: bool = True
     allow_loss_sells: bool = False            # taxable sells at a loss even when taxable sells aren't allowed
     # Accepted loss switches: (account_id, security_id) of phased-out taxable holdings at a
@@ -623,12 +629,15 @@ def _solve(p: Problem, relocate: dict | None = None) -> Result:
             notes.append(f"{s.ticker} in {a.name}: sale at a loss blocked – bought within the last 30 days.")
 
         trim = s_id in trimming and q_held > 0 and s.sellable and (not a.taxable or loss_ps > 0)
-        if group is not None and group not in over and not loss_switch and not trim:
+        if group is not None and group not in over and not loss_switch and not trim \
+                and (a_id, s_id) not in p.sell_anyway:
             # Not over target: only a last-resort relocation may sell it – and never a taxable
             # loss, since what's rebought could be identical property.
             can_sell = can_sell and relocate is not None and not is_loss
         if trim:
             can_sell = not (is_loss and sl_applies and s_id in p.recent_buys)
+        if (a_id, s_id) in p.no_sell:
+            can_sell = False
         q_sell = q_held
         if relocate is not None and group is None and not loss_switch:
             q_sell = min(q_held, relocate.get((a_id, s_id), 0.0))
@@ -643,6 +652,7 @@ def _solve(p: Problem, relocate: dict | None = None) -> Result:
         sell_cost = (W.idle_cash + W.turnover) * s.price + (W.gain * max(gain_ps, 0.0) if a.taxable else 0.0)
         if phasing_out:
             sell_cost -= W.migrate * s.price
+        sell_cost += p.sell_penalty.get((a_id, s_id), 0.0) * s.price
         extra = 0.0                       # only while choosing the trades, not while sizing them
         if group is not None:
             order = p.groups[group].order.get(a_id, [])
