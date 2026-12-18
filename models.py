@@ -137,6 +137,7 @@ class Portfolio(db.Model):
                                         cascade='all, delete-orphan')
     plan_overrides = db.relationship('PlanOverride', lazy=True, cascade='all, delete-orphan')
     tax_years = db.relationship('TaxYear', lazy=True, cascade='all, delete-orphan', order_by='TaxYear.year')
+    setting_changes = db.relationship('SettingChange', lazy=True, cascade='all, delete-orphan')
 
     def __repr__(self):
         return f'<Portfolio {self.id} {self.name}>'
@@ -754,3 +755,21 @@ class TaxYear(db.Model):
     rrsp_room = db.Column(db.Float)
     tfsa_room = db.Column(db.Float)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class SettingChange(db.Model):
+    """One setting changed: by a form (source 'form'), by putting an old value back
+    ('revert') or, from Phase 1, by an accepted advisor proposal ('advisor').
+    See services/changelog.py."""
+    __tablename__ = 'setting_changes'
+
+    id = db.Column(db.Integer, primary_key=True)
+    portfolio_id = db.Column(db.Integer, db.ForeignKey('portfolios.id'), nullable=False, index=True)
+    changed_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+    setting = db.Column(db.String(200), nullable=False)     # label as it read when changed
+    old_value = db.Column(db.Text)
+    new_value = db.Column(db.Text)
+    source = db.Column(db.String(20), default='form')
+    note = db.Column(db.Text)                                # e.g. the advisor's reason
+    revert = db.Column(db.Text)                              # JSON {model, id, field, value}; NULL = can't
+    reverted_at = db.Column(db.DateTime)
