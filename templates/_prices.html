@@ -12,4 +12,7 @@
         <span class="muted small">No price sheet yet – prices only change when you type them.
             <a href="{{ url_for('settings') }}#price_sheet_id">Add one in Settings</a></span>
     {% endif %}
+    {% if price_status.review_due %}
+        <span class="small"><a href="{{ url_for('rebalance') }}#price-review">{{ price_status.review_due }} typed price{{ 's' if price_status.review_due != 1 }} to check</a></span>
+    {% endif %}
 </div>

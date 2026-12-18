@@ -10,11 +10,11 @@
         <div>
             <h2 style="margin: 0;">Target Asset Allocation</h2>
             <p style="color: var(--muted); margin: 0.5rem 0 0 0;">Define the percentage allocation for each asset class. Total should equal 100%.</p>
-            <p style="color: var(--muted); font-size: 0.9rem; margin: 0.3rem 0 0 0;"><em>Note: Account restrictions are set per-security on the Securities page.</em></p>
+            <p style="color: var(--muted); font-size: 0.9rem; margin: 0.3rem 0 0 0;"><em>Note: what each account type buys for a class is set under Settings → Buying order.</em></p>
         </div>
     </div>
 
-    {% if targets %}
+    {% if targets or groups %}
     <table>
         <thead>
             <tr>
@@ -59,9 +59,17 @@
             </tr>
             {% endfor %}
             
+            {% for g in groups %}
+            <tr>
+                <td><strong>{{ g.name }}</strong> <span class="badge badge-accent">group</span>
+                    <span class="sub" style="white-space: normal;">{% for m in g.members %}{{ m.name }} {{ '%g'|format(m.min) }}–{{ '%g'|format(m.max) }}%{{ ', ' if not loop.last }}{% endfor %}</span></td>
+                <td class="text-right">{{ "%.1f"|format(g.target) }}%</td>
+                <td><a href="{{ url_for('edit_group', group_id=g.group_id) }}" class="btn btn-sm btn-warning">Edit</a></td>
+            </tr>
+            {% endfor %}
             <tr style="background: var(--bg); font-weight: bold;">
                 <td>Total:</td>
-                <td class="text-right" id="total-percentage">{{ "%.1f"|format(targets|sum(attribute='target_percentage')) }}%</td>
+                <td class="text-right" id="total-percentage">{{ "%.1f"|format(total) }}%</td>
                 <td></td>
             </tr>
         </tbody>
@@ -105,7 +113,7 @@
             </div>
             
             <div style="padding: 0.75rem; background: var(--bg); border-radius: 4px; margin-bottom: 1rem; font-size: 0.9rem;">
-                <strong>💡 Tip:</strong> Set account restrictions per security on the <a href="{{ url_for('securities') }}">Securities page</a>.
+                <strong>💡 Tip:</strong> Set what each account type buys for a class under <a href="{{ url_for('settings', _anchor='buying-order') }}">Settings → Buying order</a>.
             </div>
             
             <div style="display: flex; gap: 1rem; margin-top: 1.5rem;">

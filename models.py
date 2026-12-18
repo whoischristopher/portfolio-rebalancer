@@ -6,6 +6,16 @@ from extensions import db
 # its own, so the app asks for the statement date and flags it after this many days.
 BOOK_VALUE_STALE_DAYS = 90
 
+# Days after which a price nobody feeds automatically has to be checked before a plan is
+# made (Portfolio.manual_price_max_days; 0 = never ask).
+MANUAL_PRICE_MAX_DAYS = 3
+
+# Security.buy_status: may the plan put money into it?
+BUY_OPEN = 'open'            # anywhere the account restrictions allow
+BUY_EXISTING = 'existing'    # only accounts that already hold it (no new positions)
+BUY_CLOSED = 'closed'        # no new money at all
+BUY_STATUSES = (BUY_OPEN, BUY_EXISTING, BUY_CLOSED)
+
 class User(UserMixin, db.Model):
     '''User model for authentication'''
     __tablename__ = 'users'
@@ -67,7 +77,37 @@ class Portfolio(db.Model):
     # realises a loss of at least this % of its book value (the replacement must not be
     # treated as identical property). Shown as an opt-in offer on the Rebalance page.
     loss_switch_min_pct = db.Column(db.Float, default=20.0)
+    # Ask to check typed prices/values older than this many days before planning. 0 = never.
+    manual_price_max_days = db.Column(db.Integer, default=MANUAL_PRICE_MAX_DAYS)
     last_plan_summary = db.Column(db.Text)                        # JSON from rebalancer.generate_plan
+    # What the upgrade did with the old Securities-page restrictions (JSON list of lines),
+    # shown on the Buying order page until dismissed.
+    buying_order_notice = db.Column(db.Text)
+    # Currency conversion fee schedule, JSON [[from amount (base), % fee], …] ascending from 0.
+    # NULL/empty = conversions are free (planned at spot rate).
+    fx_fee_tiers = db.Column(db.Text)
+    # Spending tiers (Settings). Off unless a spending need is set. The need is a yearly
+    # amount in the base currency as of spending_as_of, indexed by spending_index_pct a year.
+    spending_need = db.Column(db.Float)
+    spending_as_of = db.Column(db.Date)
+    spending_index_pct = db.Column(db.Float, default=2.0)
+    retirement_date = db.Column(db.Date)              # withdrawals start; the prompt shows from here
+    tiers_lead_years = db.Column(db.Float, default=0.0)   # short-term minimums apply this long before it
+    external_cash_years = db.Column(db.Float)         # T1: years of spending to keep outside the portfolio
+    short_term_years = db.Column(db.Float)            # T2: years of spending in short-term-tagged securities
+    # A withdrawal to fund external cash, planned until marked done: JSON {"account_id", "amount" (base)}.
+    planned_withdrawal = db.Column(db.Text)
+    withdrawal_account_id = db.Column(db.Integer, nullable=True)        # default account (plain id: no FK cycle)
+    # Withdrawals don't sell equities more than this % (relative to their target) below target.
+    equity_floor_pct = db.Column(db.Float, default=10.0)
+
+    @property
+    def fx_tiers(self) -> list:
+        import json
+        try:
+            return [tuple(t) for t in json.loads(self.fx_fee_tiers)] if self.fx_fee_tiers else []
+        except (ValueError, TypeError):
+            return []
     # Optional: also respect the superficial-loss rule against trades recorded in this
     # other portfolio (e.g. your spouse's – an affiliated person). NULL = off (default).
     sl_link_portfolio_id = db.Column(db.Integer, db.ForeignKey('portfolios.id'), nullable=True)
@@ -80,6 +120,10 @@ class Portfolio(db.Model):
     asset_classes = db.relationship('AssetClass', back_populates='portfolio', lazy=True, cascade='all, delete-orphan')
     security_preferences = db.relationship('SecurityPreference', back_populates='portfolio', lazy=True,
                                            cascade='all, delete-orphan')
+
+    allocation_groups = db.relationship('AllocationGroup', back_populates='portfolio', lazy=True,
+                                        cascade='all, delete-orphan')
+    plan_overrides = db.relationship('PlanOverride', lazy=True, cascade='all, delete-orphan')
 
     def __repr__(self):
         return f'<Portfolio {self.id} {self.name}>'
@@ -99,12 +143,61 @@ class Account(db.Model):
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     cash_balance = db.Column(db.Float, default=0.0)  # In account's currency
+    # Cash held in the other currency (USD for a CAD account, CAD for a USD one): brokers keep
+    # the two apart, and converting costs a fee (Settings).
+    cash_alt = db.Column(db.Float, default=0.0)
     
     # Relationships
     holdings = db.relationship('Holding', back_populates='account', lazy=True, cascade='all, delete-orphan')
     user = db.relationship('User', back_populates='accounts')
     portfolio = db.relationship('Portfolio', back_populates='accounts')
     
+    @property
+    def alt_currency(self) -> str:
+        return 'CAD' if (self.currency or 'CAD') == 'USD' else 'USD'
+
+    def cash_by_currency(self) -> dict:
+        """{currency: amount} of the account's cash, home currency first."""
+        return {self.currency or 'CAD': self.cash_balance or 0.0, self.alt_currency: self.cash_alt or 0.0}
+
+    def cash_in_base(self, base, exchange_rates) -> float:
+        from services.fx import convert_to_base
+        return sum(convert_to_base(v, c, base, exchange_rates) for c, v in self.cash_by_currency().items() if v)
+
+    def add_cash(self, amount, ccy, exchange_rates):
+        """Credit *amount* in *ccy* to that currency's cash (another currency: converted at spot
+        into the account's own)."""
+        from services.fx import convert_to_base
+        home = self.currency or 'CAD'
+        if ccy == self.alt_currency:
+            self.cash_alt = (self.cash_alt or 0.0) + amount
+        else:
+            self.cash_balance = (self.cash_balance or 0.0) + (
+                amount if ccy == home else convert_to_base(amount, ccy, home, exchange_rates))
+
+    def spend_cash(self, amount, ccy, exchange_rates) -> float:
+        """Pay *amount* in *ccy*: from that currency's cash first, the rest converted at spot from
+        the other. Returns the shortfall (in *ccy*) left after both are used up, without
+        taking either below 0 for it."""
+        from services.fx import convert_to_base
+        home = self.currency or 'CAD'
+        mine, other = ('cash_alt', 'cash_balance') if ccy == self.alt_currency else ('cash_balance', 'cash_alt')
+        mine_ccy = ccy if ccy in (home, self.alt_currency) else home
+        need = amount if mine_ccy == ccy else convert_to_base(amount, ccy, mine_ccy, exchange_rates)
+        have = getattr(self, mine) or 0.0
+        take = min(max(have, 0.0), need)
+        setattr(self, mine, have - take)
+        need -= take
+        if need <= 1e-9:
+            return 0.0
+        other_ccy = self.alt_currency if mine == 'cash_balance' else home
+        need_other = convert_to_base(need, mine_ccy, other_ccy, exchange_rates)
+        have = getattr(self, other) or 0.0
+        take = min(max(have, 0.0), need_other)
+        setattr(self, other, have - take)
+        left = convert_to_base(need_other - take, other_ccy, ccy, exchange_rates)
+        return left if left > 1e-6 else 0.0
+
     def total_value_in_base_currency(self, exchange_rates):
         '''Calculate total account value in base currency'''
         total = 0
@@ -137,6 +230,15 @@ class Holding(db.Model):
     # Date the book value was true (e.g. the statement date it was copied from). Matters
     # for provider-managed securities, whose ACB changes without any trade recorded here.
     book_value_as_of = db.Column(db.Date, nullable=True)
+    # How many broker accounts this holding is spread over, for a security with a
+    # per-account limit (Security.account_limit). E.g. PE in the TFSA held in two broker
+    # "TFSA – Private Equity" accounts because the first one reached its limit → 2, and
+    # the holding may grow to 2 × the limit. NULL/0 is read as 1.
+    broker_accounts = db.Column(db.Integer, nullable=True, default=1)
+    # When this position's value was last entered or confirmed (UTC). Used for $1-a-unit
+    # securities, where the value lives in the quantity (see services/price_review.py).
+    # NULL = unknown (rows from before this column existed).
+    valued_at = db.Column(db.DateTime, nullable=True, default=datetime.utcnow)
     notes = db.Column(db.Text)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -172,6 +274,23 @@ class Holding(db.Model):
         if self.book_value is None or self.book_value_as_of is None:
             return True
         return self.book_value_age_days > BOOK_VALUE_STALE_DAYS
+
+    @property
+    def broker_account_count(self):
+        return max(1, int(self.broker_accounts or 1))
+
+    @property
+    def limit_value(self):
+        """Most this holding may be worth (security currency) before the plan stops buying
+        it here – None when the security has no per-account limit."""
+        lim = self.security.account_limit
+        return None if not lim or lim <= 0 else lim * self.broker_account_count
+
+    @property
+    def limit_room(self):
+        """What can still be added before the limit (security currency, never negative)."""
+        lim = self.limit_value
+        return None if lim is None else max(0.0, lim - self.market_value)
 
     @property
     def ticker(self):
@@ -261,6 +380,9 @@ class RebalanceTransaction(db.Model):
     # accepts). Kept per trade so base-currency ACB can be rebuilt later.
     fx_rate = db.Column(db.Float, nullable=True)
     fx_rate_source = db.Column(db.String(20), nullable=True)  # 'boc' | 'manual' | 'spot'
+    # A buy paid for by the expected proceeds of a pending redemption: shown, but it can't be
+    # recorded until the money arrives (the plan is rebuilt then anyway).
+    awaiting_redemption = db.Column(db.Boolean, default=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     
     account = db.relationship('Account')
@@ -273,7 +395,10 @@ class RebalanceTransaction(db.Model):
 
 class PendingRedemption(db.Model):
     '''A redemption request filed for an illiquid holding, paid out months later.
-    While pending, the units are left out of rebalancing (treated as already gone).'''
+    While pending, the units are left out of rebalancing. With reinvest (the default) the
+    expected proceeds are earmarked as cash in the account: the plan spends them, and the
+    buys they pay for wait until the money arrives. Without it (money to be withdrawn) the
+    proceeds are left out too.'''
     __tablename__ = 'pending_redemptions'
 
     id = db.Column(db.Integer, primary_key=True)
@@ -287,6 +412,7 @@ class PendingRedemption(db.Model):
     status = db.Column(db.String(10), default='pending')    # pending | received | cancelled
     received_on = db.Column(db.Date, nullable=True)
     proceeds = db.Column(db.Float, nullable=True)           # security currency
+    reinvest = db.Column(db.Boolean, default=True)          # False = proceeds will be withdrawn
 
     account = db.relationship('Account')
     security = db.relationship('Security')
@@ -304,6 +430,118 @@ class AssetClass(db.Model):
     securities = db.relationship('Security', back_populates='asset_class', cascade='all, delete-orphan')
 
     targets = db.relationship('Target', back_populates='asset_class', cascade='all, delete-orphan')
+    allocations = db.relationship('SecurityAllocation', back_populates='asset_class', cascade='all, delete-orphan')
+    group_membership = db.relationship('AllocationGroupMember', back_populates='asset_class',
+                                       cascade='all, delete-orphan')
+    buying_order = db.relationship('ClassAccountPreference', back_populates='asset_class',
+                                   cascade='all, delete-orphan', order_by='ClassAccountPreference.rank')
+
+
+# ---------- Asset class groups ---------- #
+class AllocationGroup(db.Model):
+    """Several asset classes sharing one target, e.g. Bonds 11% = Canadian + US bonds. The
+    member classes have no Target of their own. See services/groups.py."""
+    __tablename__ = 'allocation_groups'
+    __table_args__ = (db.UniqueConstraint('portfolio_id', 'name', name='uq_allocation_groups_portfolio_name'),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    portfolio_id = db.Column(db.Integer, db.ForeignKey('portfolios.id'), nullable=False, index=True)
+    name = db.Column(db.String(100), nullable=False)
+    target_percentage = db.Column(db.Float, nullable=False)
+
+    portfolio = db.relationship('Portfolio', back_populates='allocation_groups')
+    members = db.relationship('AllocationGroupMember', back_populates='group', cascade='all, delete-orphan',
+                              order_by='AllocationGroupMember.id')
+    preferences = db.relationship('GroupAccountPreference', back_populates='group', cascade='all, delete-orphan',
+                                  order_by='GroupAccountPreference.rank')
+
+
+class AllocationGroupMember(db.Model):
+    """A class in a group and the range it may move in, in % of the portfolio. The unique
+    asset_class_id is what keeps a class in one group only."""
+    __tablename__ = 'allocation_group_members'
+
+    id = db.Column(db.Integer, primary_key=True)
+    group_id = db.Column(db.Integer, db.ForeignKey('allocation_groups.id'), nullable=False, index=True)
+    asset_class_id = db.Column(db.Integer, db.ForeignKey('asset_classes.id'), nullable=False, unique=True)
+    min_percentage = db.Column(db.Float, nullable=False, default=0.0)
+    max_percentage = db.Column(db.Float, nullable=False)
+    # LEGACY (spending tiers v1): converted to Portfolio.short_term_years + Security.short_term on upgrade.
+    min_years = db.Column(db.Float)
+
+    group = db.relationship('AllocationGroup', back_populates='members')
+    asset_class = db.relationship('AssetClass', back_populates='group_membership')
+
+
+class GroupAccountPreference(db.Model):
+    """What to buy for a group in accounts of a type: rank 1 first, the next only when the
+    ones before it are at a limit or can't be bought."""
+    __tablename__ = 'group_account_preferences'
+    __table_args__ = (db.UniqueConstraint('group_id', 'account_type', 'security_id', name='uq_group_pref_security'),
+                      db.UniqueConstraint('group_id', 'account_type', 'rank', name='uq_group_pref_rank'))
+
+    id = db.Column(db.Integer, primary_key=True)
+    group_id = db.Column(db.Integer, db.ForeignKey('allocation_groups.id'), nullable=False, index=True)
+    account_type = db.Column(db.String(50), nullable=False)
+    rank = db.Column(db.Integer, nullable=False)
+    security_id = db.Column(db.Integer, db.ForeignKey('securities.id'), nullable=False)
+
+    group = db.relationship('AllocationGroup', back_populates='preferences')
+    security = db.relationship('Security', back_populates='group_preferences')
+
+
+class Withdrawal(db.Model):
+    """A withdrawal to fund external cash (spending tiers), recorded when marked done."""
+    __tablename__ = 'withdrawals'
+
+    id = db.Column(db.Integer, primary_key=True)
+    portfolio_id = db.Column(db.Integer, db.ForeignKey('portfolios.id'), nullable=False, index=True)
+    account_id = db.Column(db.Integer, db.ForeignKey('accounts.id', ondelete='SET NULL'), nullable=True)
+    amount = db.Column(db.Float, nullable=False)          # base currency
+    date = db.Column(db.Date, nullable=False)
+
+    account = db.relationship('Account')
+
+
+class PlanOverride(db.Model):
+    """A review-step override: in this account, the group's buy goes to this security – all
+    of it (amount NULL), or exactly this much (base currency) with the rest following the
+    buying order. Kept across the re-plans after each recorded trade; used up when a buy
+    of that security in that account is recorded, and cleared by a fresh "Generate"."""
+    __tablename__ = 'plan_overrides'
+    __table_args__ = (db.UniqueConstraint('account_id', 'group_id', name='uq_plan_override_account_group'),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    portfolio_id = db.Column(db.Integer, db.ForeignKey('portfolios.id'), nullable=False, index=True)
+    account_id = db.Column(db.Integer, db.ForeignKey('accounts.id', ondelete='CASCADE'), nullable=False)
+    group_id = db.Column(db.Integer, db.ForeignKey('allocation_groups.id', ondelete='CASCADE'), nullable=False)
+    security_id = db.Column(db.Integer, db.ForeignKey('securities.id', ondelete='CASCADE'), nullable=False)
+    amount = db.Column(db.Float, nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    account = db.relationship('Account')
+    group = db.relationship('AllocationGroup')
+    security = db.relationship('Security')
+
+
+class ClassAccountPreference(db.Model):
+    """The buying order of an asset class that isn't in a group, like GroupAccountPreference:
+    what accounts of a type may buy for the class, rank 1 first. A class with no rows at all
+    may be bought anywhere, any of its securities; once it has some, an account type without
+    a list doesn't buy it. While the class is in a group, the group's order is used instead."""
+    __tablename__ = 'class_account_preferences'
+    __table_args__ = (
+        db.UniqueConstraint('asset_class_id', 'account_type', 'security_id', name='uq_class_pref_security'),
+        db.UniqueConstraint('asset_class_id', 'account_type', 'rank', name='uq_class_pref_rank'))
+
+    id = db.Column(db.Integer, primary_key=True)
+    asset_class_id = db.Column(db.Integer, db.ForeignKey('asset_classes.id'), nullable=False, index=True)
+    account_type = db.Column(db.String(50), nullable=False)
+    rank = db.Column(db.Integer, nullable=False)
+    security_id = db.Column(db.Integer, db.ForeignKey('securities.id'), nullable=False)
+
+    asset_class = db.relationship('AssetClass', back_populates='buying_order')
+    security = db.relationship('Security', back_populates='class_preferences')
 
 
 # ---------- Security / SecurityPreference Models ---------- #
@@ -326,6 +564,20 @@ class Security(db.Model):
     # underlying stock trades are the real dispositions.
     is_managed = db.Column(db.Boolean, default=False)
     last_price = db.Column(db.Float, nullable=True)   # THE price (security currency); holdings mirror it
+    # When last_price was last read from the sheet, typed or confirmed (UTC). NULL = unknown.
+    price_updated_at = db.Column(db.DateTime, nullable=True, default=datetime.utcnow)
+    # Can the plan buy it? One of BUY_STATUSES, e.g. 'existing' for a product the provider
+    # closed to new positions but still lets you top up.
+    buy_status = db.Column(db.String(10), default=BUY_OPEN)
+    # Broker's maximum allocation per account, by market value, in the security's currency
+    # (e.g. $220k for a private equity fund held as its own broker account). The plan never
+    # buys a holding past account_limit × Holding.broker_accounts. NULL = no limit.
+    account_limit = db.Column(db.Float, nullable=True)
+    # Most of the whole portfolio this security may make up, in %. Buys stop there; growing
+    # past it never causes a sale. NULL = no cap.
+    portfolio_cap_pct = db.Column(db.Float, nullable=True)
+    # Spending tiers: counts toward the short-term (T2) tier of its group.
+    short_term = db.Column(db.Boolean, default=False)
     # Gradual migration: this security is being phased out in favour of replaced_by (same
     # portfolio and asset class) – the DEFAULT replacement; account_replacements override
     # it per account (a different security, or "keep it here"). Where it's being replaced
@@ -350,8 +602,38 @@ class Security(db.Model):
 
     # Optional if you want holdings to reference this security directly
     holdings = db.relationship('Holding', back_populates='security', cascade='all, delete-orphan')
+    # Hybrid product: the asset classes it's spread over (empty = all in asset_class).
+    allocations = db.relationship('SecurityAllocation', back_populates='security', cascade='all, delete-orphan',
+                                  order_by='SecurityAllocation.percentage.desc()')
+    group_preferences = db.relationship('GroupAccountPreference', back_populates='security',
+                                        cascade='all, delete-orphan')
+    class_preferences = db.relationship('ClassAccountPreference', back_populates='security',
+                                        cascade='all, delete-orphan')
     account_replacements = db.relationship('SecurityReplacement', foreign_keys='SecurityReplacement.security_id',
                                            back_populates='security', cascade='all, delete-orphan')
+
+    @property
+    def is_hybrid(self):
+        return bool(self.allocations)
+
+    @property
+    def class_weights(self):
+        """{asset_class_id: fraction of its value}; a plain security is 100% in its class."""
+        if self.allocations:
+            return {a.asset_class_id: a.percentage / 100 for a in self.allocations}
+        return {} if self.asset_class_id is None else {self.asset_class_id: 1.0}
+
+    @property
+    def asset_class_label(self):
+        """'Bonds', or 'Private Equity 40%, Infrastructure 35%, …' for a hybrid."""
+        if self.allocations:
+            return ', '.join(f'{a.asset_class.name} {a.percentage:g}%' for a in self.allocations)
+        return self.asset_class.name if self.asset_class else '—'
+
+    @property
+    def is_unit_priced(self):
+        """Typed price of exactly 1: the position's value is kept in the quantity."""
+        return not self.auto_update_price and self.last_price is not None and abs(self.last_price - 1) < 1e-9
 
     def override_for(self, account_id):
         """This account's own choice: a SecurityReplacement row (replacement None = keep), or None."""
@@ -379,6 +661,22 @@ class Security(db.Model):
         return out
 
 
+class SecurityAllocation(db.Model):
+    """One asset class of a hybrid security and its share, e.g. a private market fund that
+    is 40% private equity, 35% infrastructure, 25% private credit. A security's rows add up
+    to 100; Security.asset_class is the largest of them."""
+    __tablename__ = 'security_allocations'
+    __table_args__ = (db.UniqueConstraint('security_id', 'asset_class_id', name='uq_security_allocation_class'),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    security_id = db.Column(db.Integer, db.ForeignKey('securities.id'), nullable=False, index=True)
+    asset_class_id = db.Column(db.Integer, db.ForeignKey('asset_classes.id'), nullable=False)
+    percentage = db.Column(db.Float, nullable=False)
+
+    security = db.relationship('Security', back_populates='allocations')
+    asset_class = db.relationship('AssetClass', back_populates='allocations')
+
+
 class SecurityReplacement(db.Model):
     """Per-account override of a phase-out: in this account, security is replaced by
     replacement – or, with replacement_id NULL, kept (not phased out there)."""
@@ -396,6 +694,9 @@ class SecurityReplacement(db.Model):
 
 
 class SecurityPreference(db.Model):
+    """LEGACY: per-security account restrictions (Restricted / Prioritized). Replaced by
+    buying orders (ClassAccountPreference, GroupAccountPreference); migrations.py converts
+    any rows left on startup and deletes them. Nothing else reads this table."""
     __tablename__ = 'security_preferences'
 
     id = db.Column(db.Integer, primary_key=True)

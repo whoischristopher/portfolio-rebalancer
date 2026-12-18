@@ -8,6 +8,7 @@
         {% include "_prices.html" %}
     </div>
     <form method="POST" action="{{ url_for('generate_rebalance') }}">
+        <input type="hidden" name="fresh" value="1">
         <button type="submit" class="btn btn-primary">Generate rebalancing plan</button>
     </form>
 </div>
@@ -35,12 +36,16 @@
     {% endif %}
 </div>
 
+{% include "_price_review.html" %}
+
 {% if plan and plan.redemptions %}
 <div class="card" style="border-left: 5px solid var(--warn); background: var(--warn-soft);">
     <h2 style="color: var(--warn);">⚠️ Action needed: file a redemption request</h2>
     <p style="color: var(--ink-2);">These holdings can't be sold on demand, and they put their asset class beyond your
         {{ "%.2f"|format(balanced_threshold) }}-point band. File a redemption request with the provider, then record it
-        here: the units are left out of planning until the money arrives, so the rest of the portfolio is ready for it.</p>
+        here: the units are left out of planning, and the expected proceeds are earmarked as cash in the same account.
+        The buys they pay for are shown as <em>waiting</em> until the money arrives. Tick <em>Withdraw</em> if the
+        money is leaving the portfolio instead.</p>
     {% for r in plan.redemptions %}
     <h3 style="font-size: 1rem; margin-top: 1rem;">{{ r.asset_class }} &ndash; redeem about {{ (r.amount)|money(none, 0) }}</h3>
     <table>
@@ -59,6 +64,8 @@
                     <input type="hidden" name="security_id" value="{{ o.security_id }}">
                     <input type="number" step="0.0001" min="0" max="{{ o.available }}" name="quantity" value="{{ o.suggested_units }}" style="width: 8rem;" title="Units requested">
                     <input type="date" name="expected_on" title="Expected payout date (optional)">
+                    <label class="small" title="The money will be withdrawn, not reinvested: leave the proceeds out of the plan">
+                        <input type="checkbox" name="withdraw" value="1"> Withdraw</label>
                     <button type="submit" class="btn btn-sm btn-primary">I've filed it</button>
                 </form>
             </td>
@@ -70,18 +77,58 @@
 </div>
 {% endif %}
 
+{% if spending and spending.withdrawals %}
+<div class="card" id="withdrawal">
+    <h2>External cash (T1)</h2>
+    {% set w = spending.withdrawal %}
+    {% if w %}
+    {% set wa = accounts|selectattr('id', 'equalto', w.account_id)|first %}
+    <p>Planned withdrawal: <strong>{{ w.amount|money(none, 0) }}</strong> from <strong>{{ wa.name if wa else 'an account that no longer exists' }}</strong>. The plan raises it there and balances the rest without it.
+        Place the plan's trades in that account, withdraw the cash at your brokerage, then mark it done: the account's cash goes down by the amount.</p>
+    <div style="display: flex; gap: 0.5rem;">
+        <form method="POST" action="{{ url_for('withdrawal_done') }}"><button type="submit" class="btn btn-sm btn-success">Withdrawn – take it off the cash</button></form>
+        <form method="POST" action="{{ url_for('set_withdrawal') }}"><input type="hidden" name="cancel" value="1"><button type="submit" class="btn btn-sm btn-ghost">Cancel the withdrawal</button></form>
+    </div>
+    {% else %}
+    <p><strong>Do you need to withdraw from the portfolio to fund external cash?</strong>
+        {% if spending.external_target %}Your target outside the portfolio is {{ spending.external_target|money(none, 0) }} ({{ '%g'|format(spending.external_years) }} years × {{ spending.need|money(none, 0) }}). {% endif %}
+        The app can't see that cash, so enter what you need to top it up.</p>
+    <p class="small">{% if spending.last_withdrawal %}Last withdrawal: {{ spending.last_withdrawal.amount|money(none, 0) }} on {{ spending.last_withdrawal.date }}{% if spending.last_withdrawal.account %} from {{ spending.last_withdrawal.account }}{% endif %}; {{ spending.withdrawn_past_year|money(none, 0) }} in the past 12 months.{% else %}No withdrawal recorded yet.{% endif %}
+        {% if spending.withdrawal_due %}<strong>A year's withdrawal is due</strong> – pre-filled with one year of spending ({{ spending.need|money(none, 0) }}).{% endif %}</p>
+    <form method="POST" action="{{ url_for('set_withdrawal') }}" style="display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center;">
+        <input type="text" inputmode="decimal" name="amount" placeholder="Amount ({{ base_currency }})" aria-label="Amount to withdraw" style="width: 10rem;"
+               value="{{ '%.0f'|format(spending.need) if spending.withdrawal_due else '' }}">
+        <select name="account_id" aria-label="Account to withdraw from">
+            {% for a in accounts %}<option value="{{ a.id }}" {{ 'selected' if a.id == spending.default_account_id }}>{{ a.name }}{{ ' (registered: the withdrawal is taxable income)' if a.is_registered and a.account_type not in ('TFSA', 'FHSA') else '' }}</option>{% endfor %}
+        </select>
+        <button type="submit" class="btn btn-sm">Plan the withdrawal</button>
+    </form>
+    <p class="small" style="color: var(--muted); margin-top: 0.5rem;">You choose the account: which one to draw from is a tax decision (RRSP/RRIF withdrawals are income, LIRA withdrawals are restricted, non-registered sales may realise gains). Inside it, equities are sold if they're at or above target; otherwise short-term (T2) holdings go first, and equities more than {{ '%g'|format(spending.equity_floor_pct) }}% below target aren't sold.</p>
+    {% endif %}
+</div>
+{% endif %}
+
 {% if pending_redemptions %}
 <div class="card">
     <h2>Pending Redemptions</h2>
-    <p style="color: var(--muted);">Left out of planning until received. When the money arrives, enter the actual proceeds and mark it received: the units, book value, cash and (for taxable accounts) realised gain are updated in one step.</p>
+    <p style="color: var(--muted);">The units are left out of planning. Proceeds set to <em>Reinvest</em> are earmarked as cash in the account (at today's price), and the buys they pay for wait until the money arrives. When it does, enter the actual proceeds and mark it received: the units, book value, cash and (for taxable accounts) realised gain are updated in one step, and the plan is rebuilt with the real amount.</p>
     <table>
-        <thead><tr><th>Account</th><th>Security</th><th class="text-right">Units</th><th>Requested</th><th>Expected</th><th>Received</th><th></th></tr></thead>
+        <thead><tr><th>Account</th><th>Security</th><th class="text-right">Units</th><th class="text-right">≈ Proceeds</th><th>Proceeds</th><th>Requested</th><th>Expected</th><th>Received</th><th></th></tr></thead>
         <tbody>
         {% for r in pending_redemptions %}
         <tr>
             <td>{{ r.account.name }}</td>
             <td><strong>{{ r.security.ticker }}</strong></td>
             <td class="text-right">{{ "{:,.4f}".format(r.quantity) }}</td>
+            <td class="text-right">{{ (r.quantity * (r.security.last_price or 0))|money(r.security.currency, 0) }}</td>
+            <td>
+                <form method="POST" action="{{ url_for('set_redemption_reinvest', redemption_id=r.id) }}" style="display:flex; gap:0.4rem; align-items:center;">
+                    <input type="hidden" name="reinvest" value="{{ '0' if r.reinvest is not false else '1' }}">
+                    {% if r.reinvest is not false %}Reinvest{% else %}Withdraw{% endif %}
+                    <button type="submit" class="btn btn-sm btn-ghost" title="Switch between reinvesting and withdrawing the proceeds">
+                        {{ 'Withdraw instead' if r.reinvest is not false else 'Reinvest instead' }}</button>
+                </form>
+            </td>
             <td>{{ r.requested_on }}</td>
             <td>{% if r.expected_on %}{{ r.expected_on }}{% if r.expected_on <= today %} <span style="color:var(--warn);font-weight:bold">– due</span>{% endif %}{% else %}—{% endif %}</td>
             <td>
@@ -153,6 +200,83 @@
         </form>
     </div>
     {% endif %}
+    {% if plan.trim_offer %}
+    <div style="padding: 0.75rem 1rem; background: var(--warn-soft, #fff7e6); border-left: 4px solid var(--warn, #b7791f); border-radius: 4px; margin-bottom: 1rem;" class="small">
+        {% for d in plan.trim_offer %}<strong>{{ d.name }}</strong> is at {{ '%.2f'|format(d.before) }}% (maximum {{ '%g'|format(d.max) }}%){{ ', ' if not loop.last }}{% endfor %}.
+        New money alone won't bring {{ 'them' if plan.trim_offer|length > 1 else 'it' }} back. The plan can trim the excess in registered accounts (or taxable holdings at a loss) and rebuy elsewhere in the group.
+        <form method="POST" action="{{ url_for('generate_rebalance') }}" style="display: inline; margin-left: 0.5rem;">
+            {% if plan.override %}<input type="hidden" name="taxable" value="{{ plan.override }}">{% endif %}
+            {% if plan.loss_switch %}<input type="hidden" name="loss_switch" value="1">{% endif %}
+            <input type="hidden" name="trim" value="1">
+            <button type="submit" class="btn btn-sm">Include the trim</button>
+        </form>
+    </div>
+    {% elif plan.trim_accepted %}
+    <div style="padding: 0.75rem 1rem; background: var(--surface-2, #f4f4f2); border-radius: 4px; margin-bottom: 1rem;" class="small">
+        Includes the trim of group classes past their maximum you accepted.
+        <form method="POST" action="{{ url_for('generate_rebalance') }}" style="display: inline; margin-left: 0.5rem;">
+            {% if plan.override %}<input type="hidden" name="taxable" value="{{ plan.override }}">{% endif %}
+            {% if plan.loss_switch %}<input type="hidden" name="loss_switch" value="1">{% endif %}
+            <input type="hidden" name="trim" value="0">
+            <button type="submit" class="btn btn-sm btn-ghost">Plan without it</button>
+        </form>
+    </div>
+    {% endif %}
+    {% if plan.review or plan_overrides %}
+    <div id="review" style="padding: 0.75rem 1rem; border: 1px solid var(--border, #ddd); border-radius: 4px; margin-bottom: 1rem;">
+        <h3 style="margin-top: 0;">Review the group split</h3>
+        {% if plan.review %}
+        <p class="small" style="color: var(--muted);">
+            {% if plan.review_confirmed %}Confirmed. Overriding a line re-plans and asks again.
+            {% else %}Check where each group buy lands before placing trades. Override a line to buy a different security in that account, for the whole group buy or a set amount (the rest follows the buying order).{% endif %}
+        </p>
+        <table>
+            <thead><tr><th>Account</th><th>Buy</th><th class="text-right">Amount</th><th>Why</th><th>Override</th></tr></thead>
+            <tbody>
+            {% for it in plan.review %}
+                <tr>
+                    <td>{{ it.account }}</td>
+                    <td>{{ it.ticker }} <span class="small" style="color: var(--muted);">({{ it.group }})</span></td>
+                    <td class="text-right">{{ it.amount|money(none, 0) }}</td>
+                    <td class="small">{{ it.reason }}</td>
+                    <td>
+                        <form method="POST" action="{{ url_for('add_plan_override') }}" style="display: flex; gap: 0.25rem; align-items: center;">
+                            <input type="hidden" name="account_id" value="{{ it.account_id }}">
+                            <input type="hidden" name="group_id" value="{{ it.group_id }}">
+                            <select name="security_id" aria-label="Security">
+                                {% for sid, tk in it.choices %}<option value="{{ sid }}" {{ 'selected' if sid == it.security_id }}>{{ tk }}</option>{% endfor %}
+                            </select>
+                            <input type="number" name="amount" step="any" min="0" placeholder="All" style="width: 7rem;" aria-label="Amount (blank = all of the group buy)">
+                            <button type="submit" class="btn btn-sm btn-ghost">Override</button>
+                        </form>
+                    </td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        {% endif %}
+        {% if plan_overrides %}
+        <p class="small" style="margin-bottom: 0.25rem;"><strong>Your overrides</strong> (kept until the buy is recorded or you generate a fresh plan):</p>
+        <ul class="small" style="margin-top: 0;">
+        {% for ov in plan_overrides %}
+            <li>{{ ov.account.name }}: {{ ov.amount|money(none, 0) if ov.amount is not none else 'all of the ' ~ ov.group.name ~ ' buy in' }} {{ ov.security.ticker }}
+                <form method="POST" action="{{ url_for('delete_plan_override', override_id=ov.id) }}" style="display: inline;">
+                    <button type="submit" class="btn btn-sm btn-ghost">Remove</button>
+                </form>
+            </li>
+        {% endfor %}
+        </ul>
+        {% endif %}
+        {% for w in plan.override_warnings or [] %}
+        <p class="small" style="color: var(--danger); margin: 0.25rem 0;">⚠ {{ w }}</p>
+        {% endfor %}
+        {% if plan.review and not plan.review_confirmed %}
+        <form method="POST" action="{{ url_for('confirm_review') }}">
+            <button type="submit" class="btn btn-primary btn-sm">Confirm split</button>
+        </form>
+        {% endif %}
+    </div>
+    {% endif %}
     {% if plan.override == 'allow' %}
     <div style="padding: 0.75rem; background: var(--danger-soft); border-left: 4px solid var(--danger); border-radius: 4px; margin-bottom: 1rem;">
         This plan <strong>includes non-registered sells</strong> (you opted in).
@@ -172,6 +296,14 @@
                 <td class="text-right">{{ "%+.2f"|format(d.before) }} pts</td>
                 <td class="text-right" style="{{ 'color:var(--danger);font-weight:bold' if d.out_of_band else 'color:var(--ok)' }}">{{ "%+.2f"|format(d.after) }} pts</td>
             </tr>
+            {% for m in d.members or [] %}
+            <tr class="group-member">
+                <td>{{ m.name }}</td>
+                <td class="text-right">{{ '%g'|format(m.min) }}–{{ '%g'|format(m.max) }}%</td>
+                <td class="text-right">{{ '%.2f'|format(m.before) }}%</td>
+                <td class="text-right">{{ '%.2f'|format(m.after) }}%</td>
+            </tr>
+            {% endfor %}
         {% endfor %}
         </tbody>
     </table>
@@ -204,8 +336,10 @@
             <li><strong>Capital gains</strong> realised by selling in non-registered accounts (using each holding's book value). Losses aren't penalised.</li>
             <li><strong>Number of trades</strong> (plus your per-trade cost from Settings).</li>
             <li><strong>Number of positions</strong> &ndash; new positions are discouraged, and a small, scattered position gets closed out when that's cheap.</li>
-            <li><strong>Illiquid holdings</strong> (marked on the Securities page) are never sold. If they alone put a class over target, that class's target is raised to match and the others are reduced proportionally. If that's beyond your band, the page asks you to file a redemption request; once you record it, those units are left out of planning until the money arrives.</li>
-            <li><strong>Account priority</strong> from the Securities page &ndash; a preference, not a hard rule. Restrictions are hard rules.</li>
+            <li><strong>Illiquid holdings</strong> (marked on the Securities page) are never sold. If they alone put a class over target, that class's target is raised to match and the others are reduced proportionally. If that's beyond your band, the page asks you to file a redemption request; once you record it, those units are left out of planning and the expected proceeds are earmarked as cash in the same account (unless you mark them as withdrawn). Buys paid for by that cash are shown as <em>waiting</em> and can't be recorded until you mark the redemption received.</li>
+            <li><strong>Hybrid funds</strong> (several asset classes in one product) count toward each class by their share, so a buy is only made when it helps more than it pushes other classes off target. Products closed to new positions are only topped up where you already hold them.</li>
+            <li><strong>Asset class groups</strong> (Settings) are planned as one class: the split between their members never causes a trade. Each account buys its first choice until that reaches a limit, then the next. A group that isn't over target is sold only as a last resort, to make room in an account for another class that's outside its band and can't be fixed otherwise.</li>
+            <li><strong>Buying order</strong> (Settings): what each account type buys for a class or group, first choice first. What isn't listed for an account type isn't bought there.</li>
         </ol>
         <p><strong>Two stages:</strong> first the fewest, cheapest trades that bring every class inside its band (if everything is already inside, nothing is traded). Then those same trades &ndash; no more of them and no extra capital gain &ndash; are re-sized to land as close to target as possible, furthest-off classes first.</p>
         <p><strong>Always true:</strong> each account funds its own buys (no cash moves between accounts); no account's cash goes negative; currency is converted at spot rate.</p>
@@ -271,6 +405,16 @@ function toggleRebalancingInfo() {
                     {% endif %}
                 </td>
             </tr>
+            {% for m in item.members %}
+            <tr class="group-member">
+                <td>{{ m.name }}</td>
+                <td class="text-right">{{ m.value|money }}</td>
+                <td class="text-right">{{ "%.2f"|format(m.current) }}%</td>
+                <td class="text-right">{{ '%g'|format(m.min) }}–{{ '%g'|format(m.max) }}%</td>
+                <td></td>
+                <td>{% if m.current > m.max + 0.005 %}Over maximum{% elif m.current < m.min - 0.005 %}Under minimum{% endif %}</td>
+            </tr>
+            {% endfor %}
             {% endfor %}
             
             <tr style="background: var(--bg); font-weight: bold; border-top: 2px solid var(--line);">
@@ -306,7 +450,7 @@ function toggleRebalancingInfo() {
         </thead>
         <tbody>
             {% for txn in transactions %}
-            <tr>
+            <tr{% if txn.awaiting_redemption %} style="opacity: 0.65;"{% endif %}>
                 <td class="text-center"><strong>{{ txn.execution_order }}</strong></td>
                 <td>
                     {% if txn.action == 'SELL' %}
@@ -358,7 +502,11 @@ function toggleRebalancingInfo() {
                     {% endif %}
                 </td>
                 <td class="text-center">
-                    {% if txn.requires_user_selection %}
+                    {% if txn.awaiting_redemption %}
+                        <span class="small" style="color: var(--warn);" title="Paid for by redemption proceeds that haven't arrived yet. Mark the redemption received to place it.">⏳ Waiting for redemption proceeds</span>
+                    {% elif plan and plan.review and not plan.review_confirmed %}
+                        <a href="#review" class="small">Confirm the group split first</a>
+                    {% elif txn.requires_user_selection %}
                         <button type="submit" form="select-form-{{ txn.id }}" class="btn btn-sm btn-primary">Select & Execute</button>
                     {% else %}
                         {% set x = exec_ctx[txn.id] %}
@@ -433,7 +581,7 @@ function toggleRebalancingInfo() {
     
     <div style="margin-top: 1rem; padding: 1rem; background: var(--bg); border-radius: 4px;">
         <p style="margin: 0; font-size: 0.9rem; color: var(--muted);">
-            <strong>Note:</strong> Transactions marked with * include fractional shares to use up the account's leftover cash. Foreign-currency amounts are planned at the spot rate, so the final buy may need a small adjustment.
+            <strong>Note:</strong> Transactions marked with * include fractional shares to use up the account's leftover cash. Buys marked <em>waiting</em> are paid for by redemption proceeds that haven't arrived; they're re-planned with the actual amount when you mark the redemption received. Foreign-currency amounts are planned at the spot rate, so the final buy may need a small adjustment.
         </p>
     </div>
 </div>

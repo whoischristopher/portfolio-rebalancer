@@ -65,7 +65,7 @@
             <a href="{{ url_for('rebalance') }}" class="{{ 'active' if ep == 'rebalance' }}">{{ icon('rebalance') }}Rebalance</a>
             <div class="nav-sep"></div>
             <a href="{{ url_for('portfolios') }}" class="{{ 'active' if ep == 'portfolios' }}">{{ icon('portfolios') }}Portfolios</a>
-            <a href="{{ url_for('settings') }}" class="{{ 'active' if ep == 'settings' }}">{{ icon('settings') }}Settings</a>
+            <a href="{{ url_for('settings') }}" class="{{ 'active' if ep in ('settings', 'edit_group', 'edit_class_order') }}">{{ icon('settings') }}Settings</a>
         </nav>
 
         <div class="sidebar-foot">

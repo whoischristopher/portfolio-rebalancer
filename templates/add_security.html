@@ -24,7 +24,7 @@
         <div class="field-grid" style="grid-template-columns: 2fr 1fr 1fr; margin-top: 1rem;">
             <div class="form-group">
                 <label for="asset_class_name">Asset class</label>
-                <input type="text" name="asset_class_name" id="asset_class_name" list="ac-list" required placeholder="Pick or type a new one" autocomplete="off">
+                <input type="text" name="asset_class_name" id="asset_class_name" list="ac-list" data-single-class placeholder="Pick or type a new one" autocomplete="off">
                 <datalist id="ac-list">{% for ac in asset_classes %}<option value="{{ ac.name }}"></option>{% endfor %}</datalist>
             </div>
             <div class="form-group">
@@ -46,6 +46,21 @@
             <small class="help">For an account the provider trades inside, held here as one security priced at $1 a unit. The superficial-loss check is skipped for it, and you'll be asked for the date of its book value, since the provider's tax-loss harvesting changes that without any trade recorded here.</small>
         </div>
 
+        <div class="form-group" style="max-width: 26rem; margin-bottom: 1.5rem;">
+            <label for="account_limit">Maximum per broker account (market value)</label>
+            <input type="number" step="0.01" min="0" id="account_limit" name="account_limit" value="" placeholder="No limit">
+            <small class="help">For products the broker holds as accounts of their own with a maximum allocation each (e.g. private equity $220,000, private credit $440,000), in the security's currency. The plan never buys a holding past this × the number of broker accounts it's spread over (set on each holding). Leave blank for no limit.</small>
+        </div>
+        <div class="form-group" style="max-width: 26rem; margin-bottom: 1.5rem;">
+            <label for="portfolio_cap_pct">Maximum share of the portfolio (%)</label>
+            <input type="number" step="0.1" min="0" max="100" id="portfolio_cap_pct" name="portfolio_cap_pct" value="" placeholder="No maximum">
+            <small class="help">All accounts together. Buys stop there; growing past it never causes a sale. Leave blank for no maximum.</small>
+        </div>
+        <div class="form-group" style="max-width: 26rem; margin-bottom: 1.5rem;">
+            <label class="check"><input type="checkbox" name="short_term" > Short-term (T2 spending tier)</label>
+            <small class="help">For a short-term bond fund (e.g. ZSDB). Tagged securities together are kept at Settings → Spending tiers' years of spending once tiers are active; the rest of their group is T3. They must all be in one asset class group.</small>
+        </div>
+        {% set sec = none %}{% include "_security_mix.html" %}
         <div class="btn-row">
             <button type="submit" class="btn btn-primary">Add security</button>
             <a href="{{ url_for('securities') }}" class="btn btn-ghost">Cancel</a>

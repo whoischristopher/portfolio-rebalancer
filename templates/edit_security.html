@@ -24,7 +24,7 @@
         <div class="field-grid" style="grid-template-columns: 2fr 1fr 1fr; margin-top: 1rem;">
             <div class="form-group">
                 <label for="asset_class_name">Asset class</label>
-                <input type="text" name="asset_class_name" id="asset_class_name" list="ac-list" required value="{{ security.asset_class.name if security.asset_class else '' }}" placeholder="Pick or type a new one" autocomplete="off">
+                <input type="text" name="asset_class_name" id="asset_class_name" list="ac-list" data-single-class value="{{ security.asset_class.name if security.asset_class else '' }}" placeholder="Pick or type a new one" autocomplete="off">
                 <datalist id="ac-list">{% for ac in asset_classes %}<option value="{{ ac.name }}"></option>{% endfor %}</datalist>
             </div>
             <div class="form-group">
@@ -46,21 +46,36 @@
             <small class="help">For an account the provider trades inside, held here as one security priced at $1 a unit. The superficial-loss check is skipped for it, and you'll be asked for the date of its book value, since the provider's tax-loss harvesting changes that without any trade recorded here.</small>
         </div>
 
+        <div class="form-group" style="max-width: 26rem; margin-bottom: 1.5rem;">
+            <label for="account_limit">Maximum per broker account (market value)</label>
+            <input type="number" step="0.01" min="0" id="account_limit" name="account_limit" value="{{ '%.2f'|format(security.account_limit) if security.account_limit else '' }}" placeholder="No limit">
+            <small class="help">For products the broker holds as accounts of their own with a maximum allocation each (e.g. private equity $220,000, private credit $440,000), in the security's currency. The plan never buys a holding past this × the number of broker accounts it's spread over (set on each holding). Leave blank for no limit.</small>
+        </div>
+        <div class="form-group" style="max-width: 26rem; margin-bottom: 1.5rem;">
+            <label for="portfolio_cap_pct">Maximum share of the portfolio (%)</label>
+            <input type="number" step="0.1" min="0" max="100" id="portfolio_cap_pct" name="portfolio_cap_pct" value="{{ '%g'|format(security.portfolio_cap_pct) if security.portfolio_cap_pct is not none else '' }}" placeholder="No maximum">
+            <small class="help">All accounts together. Buys stop there; growing past it never causes a sale. Leave blank for no maximum.</small>
+        </div>
+        <div class="form-group" style="max-width: 26rem; margin-bottom: 1.5rem;">
+            <label class="check"><input type="checkbox" name="short_term" {% if security.short_term %}checked{% endif %}> Short-term (T2 spending tier)</label>
+            <small class="help">For a short-term bond fund (e.g. ZSDB). Tagged securities together are kept at Settings → Spending tiers' years of spending once tiers are active; the rest of their group is T3. They must all be in one asset class group.</small>
+        </div>
+        {% set sec = security %}{% include "_security_mix.html" %}
         <fieldset class="migration">
             <legend>Phase out (gradual switch to another security)</legend>
             <div class="form-group" style="max-width: 26rem;">
                 <label for="replaced_by_id">Replace {{ security.ticker }} with</label>
                 <select name="replaced_by_id" id="replaced_by_id" data-migration-select>
                     <option value="">– no default (only the accounts set below) –</option>
-                    <option value="auto" {% if security.phase_out_auto %}selected{% endif %}>By account preferences (automatic)</option>
+                    <option value="auto" {% if security.phase_out_auto %}selected{% endif %}>By buying order (automatic)</option>
                     {% for s in replacement_options %}
                     <option value="{{ s.id }}" {% if s.id == security.replaced_by_id %}selected{% endif %}>{{ s.ticker }}{% if s.name %} – {{ s.name }}{% endif %}</option>
                     {% endfor %}
                 </select>
                 <small class="help"><strong>Automatic</strong> uses, in each account, the {{ security.asset_class.name if security.asset_class else '' }}
-                    security your account preferences favour there (Securities → Restricted / Prioritized) – e.g. one fund
-                    restricted to the RRSP, another prioritized for the non-registered account. Or pick one security for
-                    every account. Leave it empty and set no accounts below to keep {{ security.ticker }}.</small>
+                    security first on the buying order for that account's type (Settings → Buying order) – e.g. BIV in the
+                    RRSP, ZSDB in the non-registered account. Without a buying order, the one most already held there. Or pick one
+                    security for every account. Leave it empty and set no accounts below to keep {{ security.ticker }}.</small>
                 {% if accounts %}
                 <table class="per-account-table auto-preview" data-auto-preview>
                     <thead><tr><th>Automatic would use</th><th></th></tr></thead>
@@ -71,7 +86,7 @@
                     </tbody>
                 </table>
                 {% endif %}
-                {% if not replacement_options %}<small class="help">Add the new security to {{ security.asset_class.name if security.asset_class else 'this asset class' }} first (Securities → Add).</small>{% endif %}
+                {% if not replacement_options and not security.is_hybrid %}<small class="help">Add the new security to {{ security.asset_class.name if security.asset_class else 'this asset class' }} first (Securities → Add).</small>{% endif %}
                 {% if security.replacing %}<small class="help">{{ security.ticker }} is the replacement for {{ security.replacing|map(attribute='ticker')|join(', ') }}.</small>{% endif %}
             </div>
 
@@ -79,7 +94,7 @@
             <details class="per-account" {% if overrides %}open{% endif %}>
                 <summary>Exceptions for some accounts{% if overrides %} ({{ overrides|length }} set){% endif %}</summary>
                 <p class="help">Override the default in an account – a specific replacement, or keep {{ security.ticker }} there.
-                    A replacement must be allowed in that account under its restrictions.</p>
+                    A replacement must be on the buying order for that account's type, if its class has one.</p>
                 <table class="per-account-table">
                     <tbody>
                     {% for a in accounts %}

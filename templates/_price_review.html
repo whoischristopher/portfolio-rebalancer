@@ -1,0 +1,48 @@
+{# Typed prices/values that nothing updates automatically and that are due for a check
+   (services/price_review.py). Needs review_items, review_max_days, review_args. #}
+{% if review_items %}
+<div class="card price-review" id="price-review">
+    <h2>Check these prices before rebalancing</h2>
+    <p class="muted">Nothing has updated these in the last {{ review_max_days }} day{{ 's' if review_max_days != 1 }}. Compare each with
+        what your provider shows, change what has moved, then save. Figures you leave as they are count as checked.</p>
+    <form method="POST" action="{{ url_for('review_prices') }}" data-price-review>
+        <input type="hidden" name="taxable" value="{{ review_args.taxable }}">
+        <input type="hidden" name="loss_switch" value="{{ review_args.loss_switch }}">
+        <div class="table-wrap">
+        <table>
+            <thead><tr><th>Security</th><th>Account</th><th>Last checked</th><th class="text-right">Current figure</th></tr></thead>
+            <tbody>
+            {% for i in review_items %}
+            {% set field = i.kind ~ '_' ~ i.id %}
+            <tr>
+                <td><strong>{{ i.ticker }}</strong><span class="sub">{{ i.name }}</span></td>
+                <td>{{ i.accounts }}</td>
+                <td>{% if i.days is none %}never{% else %}{{ i.days }} days ago{% endif %}
+                    {% if i.from_sheet %}<span class="sub">your price sheet gives no price for it</span>{% endif %}</td>
+                <td class="text-right">
+                    <label class="review-field" for="{{ field }}"><span class="muted small">{{ 'Total value' if i.kind == 'value' else 'Price per unit' }}, {{ i.currency }}</span>
+                    <input type="text" inputmode="decimal" id="{{ field }}" name="{{ field }}" required autocomplete="off"
+                           value="{% if i.current is not none %}{{ ('%.2f' if i.kind == 'value' else '%.4f')|format(i.current) }}{% endif %}"></label>
+                </td>
+            </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        </div>
+        {% if review_items|selectattr('kind', 'equalto', 'value')|list %}
+        <p class="help">Securities held at $1 a unit are entered as the total value of the position in that account. The book value
+            isn't changed. Money you added or took out yourself should be recorded on the holding instead.</p>
+        {% endif %}
+        <div class="btn-row" style="margin-top: 1rem;">
+            <button type="submit" name="then" value="plan" class="btn btn-primary">Save and generate plan</button>
+            <button type="submit" name="then" value="save" class="btn btn-secondary">Save only</button>
+            <button type="submit" form="skip-price-review" class="btn btn-ghost">Plan with the old figures</button>
+        </div>
+    </form>
+    <form method="POST" action="{{ url_for('generate_rebalance') }}" id="skip-price-review">
+        <input type="hidden" name="skip_price_check" value="1">
+        <input type="hidden" name="taxable" value="{{ review_args.taxable }}">
+        <input type="hidden" name="loss_switch" value="{{ review_args.loss_switch }}">
+    </form>
+</div>
+{% endif %}

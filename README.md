@@ -13,6 +13,8 @@ superficial losses in check. Built for Canadian investors (CAD base currency, US
 - [Accounts and tax status](#accounts-and-tax-status)
 - [Securities](#securities)
 - [Prices and exchange rates](#prices-and-exchange-rates)
+- [Asset class groups](#asset-class-groups)
+- [Spending tiers](#spending-tiers)
 - [How the rebalancer works](#how-the-rebalancer-works)
 - [Recording executed trades](#recording-executed-trades)
 - [Multiple portfolios](#multiple-portfolios)
@@ -29,7 +31,10 @@ superficial losses in check. Built for Canadian investors (CAD base currency, US
 - Registered vs taxable accounts, with book value (ACB) tracked only where it matters for tax
 - Prices from your own Google Sheet (`GOOGLEFINANCE`), refreshed automatically when stale
 - An optimiser (mixed-integer program) that plans all trades at once: drift band, realised gains, trade count,
-  account preferences, superficial-loss rule, illiquid and provider-managed holdings
+  buying order per account type, superficial-loss rule, illiquid and provider-managed holdings, per-account maximum
+  allocations, hybrid funds covering several asset classes, products closed to new positions
+- Asset class groups: one target for, say, all bonds, with the fund chosen per account type
+- A check of typed prices (private funds etc.) before each plan when they haven't been updated for a few days
 - Dashboard showing each asset class's drift from target against the balanced band
 - Amounts shown as `$` in the portfolio's base currency and `US$` (or `C$`) for the other currency
 
@@ -64,16 +69,45 @@ Securities and Targets can be edited on their own pages.
 ## Securities
 - One price per security, used by every holding of it. Either filled from your price sheet (auto-update on) or typed
   by hand (e.g. private funds – turn auto-update off).
-- **Account restrictions and priorities** (Securities page): *Restricted* – only the listed accounts may hold it
-  (a hard rule); *Prioritized* – prefer some accounts over others (a preference). Use these for asset location, e.g.
-  keep US-listed ETFs in the RRSP for the withholding-tax treaty exemption.
+- **Buying order** (Settings → Buying order): for an asset class, what each account type buys, first choice first,
+  e.g. US equity – RRSP: XUS, then VFV; TFSA: VFV (US-listed ETFs only in the RRSP, for the withholding-tax treaty
+  exemption). The next choice is used only when the earlier ones are at a limit or can't be bought, and the order wins
+  over topping up an existing position. What isn't listed for an account type isn't bought there, and a type with no
+  list doesn't buy the class. A class with no buying order buys any of its securities in any account. Classes in a
+  group use the group's buying order (below). The Securities page shows where each security is bought.
+  This replaces the old per-security *Restricted* / *Prioritized* settings: on upgrade, restrictions become buying
+  orders (a note on the Buying order card says what was converted) and priorities are dropped.
 - **Illiquid** (private funds and similar): bought but never sold. If they alone exceed their class's target, the
   other targets shrink proportionally; beyond the band, the Rebalance page suggests a redemption request (how many
   units, from which accounts – registered first). Recorded requests are left out of planning until you mark them
-  received, which updates units, book value, cash and realised gain in one step.
+  received, which updates units, book value, cash and realised gain in one step. Meanwhile their expected proceeds
+  are earmarked as cash in the same account: the plan spends them there, and the buys they pay for are shown as
+  *waiting* and can't be recorded until the money arrives. Mark a request *Withdraw* if the money is leaving the
+  portfolio; its proceeds are then left out of the plan.
 - **Provider-managed** (e.g. a direct-indexing account held as one security at $1/unit): traded like any other
   taxable position, but the superficial-loss checks are skipped for it – the provider's underlying trades are the
   real dispositions – and its book value needs regular updates from your statements (see above).
+- **Maximum per broker account** (e.g. private equity $220,000, private credit $440,000): for products the broker
+  holds as accounts of their own, each capped at a market value. Set the limit on the security (in its currency) and,
+  on each holding, how many broker accounts it's spread over – e.g. 2 if you opened a second "TFSA – Private Equity"
+  account because the first was full. The plan never buys a holding past *limit × broker accounts*, uses other
+  accounts with room instead, and never sells to get back under (a holding that grew past it just stops taking new
+  money). Holdings shows the room left or an *at limit* badge; the plan notes buys that fill a holding, buys into a
+  holding spread over several broker accounts (put them in one with room), and an asset class left short because
+  every account is full – the cue to open another broker account and raise the count. A holding not yet held counts
+  as one broker account (you'd open it first).
+- **New money** (Edit security): *Open*; *Top up existing positions only* – for a product the provider has closed to new
+  positions: still bought in accounts that hold it, up to the maximum above, never started in another; or *Closed* –
+  never bought. Existing holdings stay either way.
+- **Hybrid funds** (Edit security → *Covers several asset classes*): one product split by percentage, e.g. a private
+  market fund of 40% private equity / 35% private infrastructure / 25% private credit. Every dollar held, bought or
+  redeemed counts toward each class by its share. The optimiser buys it as long as that fixes more drift than it
+  causes, and uses single-class products (where still open, with room) to fill the gaps.
+  - Each class needs a **target**. A share whose class has none counts as a 0% target, which holds back buying; you're
+    warned on save and in the plan. To not track a class on its own, add its share to another (e.g. 75% / 25%).
+  - A hybrid can only move its classes in its fixed ratio. If it's the only way left to add to a class, set targets
+    that ratio can reach; the plan notes say when a class is stuck short for this reason.
+  - Hybrids can't be phased out or be a replacement, since the swap wouldn't be like for like.
 - **Phasing out (gradual migration)** – Edit security → *Replace with*: move from one security to another in the
   same asset class (e.g. a less tax-efficient ETF to a more efficient one). The phase-out is a **by-product of
   rebalancing**, never a rush:
@@ -89,15 +123,13 @@ Securities and Targets can be edited on their own pages.
   - **Treat as identical for the superficial-loss rule** (default on): two funds tracking the same index may be
     identical property, so a loss sale of one and a purchase of the other within 30 days are kept apart, and recent
     trades of either count for both. Untick only if you're sure they aren't (check with a tax professional).
-  - **Replacement by account preferences (automatic):** choose *By account preferences* and each account gets the
-    security of the same asset class that your asset-location preferences favour there. Example: Canadian bonds, B
-    restricted to the RRSP and C prioritized for the non-registered account → A is replaced by B in the RRSP and by C
-    in the non-registered account. The pick per account: lowest priority level there (Restricted-to and P1 = best,
-    unlisted under Prioritized = last), then a security whose preference names that account over one with no
-    preference, then the one already held most there, then in the portfolio. The edit page shows what automatic
-    picks for each account. Or pick **one security** for every account instead.
+  - **Replacement by buying order (automatic):** choose *By buying order* and each account gets the first security
+    on the buying order for its account type (the group's, if the class is in one). Example: Canadian bonds, with B
+    first for RRSP accounts and C first for non-registered ones → A is replaced by B in the RRSP and by C in the
+    non-registered account. A class without a buying order takes the security already held most in that account,
+    then in the portfolio. The edit page shows what automatic picks for each account. Or pick **one security** for every account instead.
   - **Exceptions per account** (optional): a specific replacement, or *Keep* the old security, in chosen accounts;
-    they win over the default. An explicit replacement must be allowed in that account under its restrictions – if it
+    they win over the default. An explicit replacement must be on the buying order for that account's type – if it
     isn't, or automatic finds nothing allowed, that account is paused (you're warned on save and in the plan).
   - Each plan says how much was moved and what's left, split registered/taxable. A migration pauses in an account
     (with a note) if its replacement has no price or isn't allowed there. Deleting the default replacement ends the
@@ -121,10 +153,111 @@ Securities and Targets can be edited on their own pages.
   When they're older than the refresh interval (Settings, default 15 minutes; 0 = off) those pages update them in the
   background and reload; generating a plan updates them first. A failed read keeps the old prices and shows a small
   "couldn't update" note (hover for the reason). GOOGLEFINANCE quotes can lag by up to 20 minutes.
+- **Typed prices are checked before planning.** Nothing updates the price of a private fund or a direct-indexing account,
+  so generating a plan first lists any holding whose figure hasn't been entered or confirmed for more than 3 days
+  (Settings, *Check typed prices older than*, per portfolio; 0 = off). Update or confirm them and the plan follows, or
+  plan with the old figures and the plan notes say so.
+  - Held at **$1 a unit**: enter each position's total value as the provider shows it. The quantity changes, book value
+    doesn't (growth isn't a cost). Record deposits and withdrawals on the holding instead.
+  - Any other typed price: enter the price per unit, once for all accounts (and your other portfolios).
+  - A sheet-priced security is listed too if the sheet has given it no price for that long.
+  - Re-planning after you record a trade doesn't stop to ask.
 - Each plan records when it was made and which prices it used; the Rebalance page warns when prices are newer than
   the plan, so share counts may be off.
 - **Exchange rates** (CAD/USD, spot – no FX spread) come from exchangerate-api.com and are cached for 4 hours; if the
   site is unreachable the last cached rate is used.
+- **Currency conversion fee** (Settings, optional): your brokerage's fee schedule by conversion size, e.g. under
+  $10,000 → 1.5%, $10,000+ → 1%, $25,000+ → 0.5%, $100,000+ → 0%. The rate of the tier a conversion falls in applies
+  to all of it. Each account's net conversion per currency in a plan is one conversion. The optimiser weighs the fee
+  like a trading cost: it prefers a security in the account's own currency when the two are otherwise equal, and it
+  pays the fee from the account's cash. The aim-for-target resizing adds no fees. The plan notes give the amount to
+  convert and the fee. Leave it empty to plan at the spot rate with no fee, as before.
+- **Cash in both currencies:** each account has a cash balance in its own currency and one in the other (USD for a
+  CAD account), as brokers keep them (Holdings page, next to each account). With a fee schedule, a buy spends cash in
+  its own currency first and only the shortfall is converted and charged; sale proceeds stay in the currency they came
+  in, and are converted back only when the account's other buys need them. Without a fee schedule the two are
+  planned as one pot, as before.
+
+## Asset class groups
+Optional (Settings → *Asset class groups*). A group gives several asset classes **one target** and leaves the split to
+the plan, based on which accounts have cash. Example:
+
+| | |
+|---|---|
+| Bonds | target 11% |
+| Range of each class | Canadian bonds 5–11%, US bonds 0–4% |
+| RRSP, LIRA buy | BIV, then ZAG |
+| TFSA buys | ZAG |
+| Non-Registered buys | ZSDB, then ZDB |
+| Maximum for one security | ZSDB 3% |
+
+All percentages are of the whole portfolio, cash included.
+- **The group is planned as one class.** Its classes have no target of their own, and the split between them never
+  causes a trade.
+- **Buying order:** each account buys its type's first choice. The next one is used only when the earlier ones are at
+  a limit (class maximum, security maximum, maximum per broker account) or can't be bought there (closed to new
+  money, no price, phased out, sold at a loss in the last 30 days). The order wins over topping up an existing
+  position. An account type with no order doesn't buy the group; Settings points these out.
+- **Maximums steer buys only.** A class or security that grows past its maximum isn't sold; new money goes elsewhere.
+- **Minimums** get the group's new money first, ahead of the buying order, but never cause a trade.
+- **Over target:** registered accounts sell first, so there's no tax – except that a non-registered holding at a loss
+  goes before them. A class past its maximum is trimmed first, then later choices before earlier ones.
+- **At or under target, nothing in the group is sold – with one last resort.** Cash can't move between accounts, so another
+  class may be stuck: say US equity is short, only allowed in the RRSP, and the cash is in a non-registered account. If
+  that class is **outside its band** and **nothing simpler fixes it**, the plan sells bonds in the RRSP to make room and
+  rebuys bonds in the non-registered account, back to target in one go. The plan notes say so. A non-registered holding
+  at a loss is never used for this.
+- **The reverse also holds:** a class that isn't over its band isn't sold to make room for the group while the group can be
+  bought with cash somewhere.
+- Small leftovers stay in cash when they aren't worth another position, and the plan notes say why.
+- **Review step.** When a plan buys into a group, the Rebalance page lists each group buy (account, security, amount,
+  reason) and asks you to **Confirm split** before any trade can be recorded. On any line you can override the
+  security, for the whole group buy in that account or a set amount (the rest follows the buying order); the plan is
+  recalculated and asks again. An override that breaks a limit (class or security maximum, maximum per broker account,
+  not on the buying order) is allowed but flagged. Overrides last through the re-plans after each recorded trade, are
+  used up when that buy is recorded, and are cleared by *Generate*.
+- **Trim offer.** A class past its maximum that new money can't bring back is offered a trim: *Include the trim* sells
+  the excess in registered accounts (or non-registered holdings at a loss) and rebuys elsewhere in the group. Nothing
+  is trimmed unless you accept.
+- A class can be in one group only, the target must be between the sum of the minimums and the sum of the maximums, and
+  all targets (groups included) must total 100% before a plan is made.
+
+## Spending tiers
+Optional (Settings → *Spending tiers*), for when you draw on the portfolio. Set per portfolio, so two portfolios can
+retire at different times. The Dashboard shows a *Spending tiers* tile once a spending need is set.
+
+| Tier | What it is | What the app does |
+|---|---|---|
+| T1 – external cash | Years of spending kept outside the portfolio (bank, HISA) | Shows the target only (years × spending). It doesn't track that money. |
+| T2 – short-term | Securities you tag **Short-term (T2)** when editing them (e.g. ZSDB) | Keeps them at **T2 years** of spending |
+| T3 – broad | The rest of their group (e.g. Bonds) | As before |
+
+Setup: Settings → Spending tiers (need, dates, T1 and T2 years), then tick *Short-term (T2)* on each short-term
+security. Their asset classes don't change: ZSDB still counts toward Canadian bonds' range.
+- **Spending need:** a yearly amount as of a date, indexed by a % a year (default 2%). Every amount shown is today's.
+- **When it applies:** the T2 minimum applies from *Withdrawals start* less *Build T2 this many years before*, or right
+  away with no date. Until then nothing changes.
+- **T2 minimum:** tagged securities must all be in one asset class group, and at least one must be on its buying order
+  (Settings and the Dashboard tile warn otherwise). Short of the minimum by **more than the band**, it's treated as
+  drift outside the band: the plan tops it up, selling the rest of the group in registered accounts (or non-registered
+  holdings at a loss) to rebuy it if new money isn't enough. Within the band, the group's new money goes there first.
+- **Withdrawal prompt:** from *Withdrawals start*, the Rebalance page asks *Do you need to withdraw from the portfolio to
+  fund external cash?* and shows the T1 target. Enter an amount and **choose the account** – which one to draw from is a
+  tax decision (RRSP/RRIF withdrawals are income, LIRA withdrawals are restricted). The plan treats it as cash leaving
+  that account: it raises the amount there and balances what stays. Once you've withdrawn it, *Withdrawn* takes it off
+  the account's cash (refused while the cash isn't there yet).
+- **Where a withdrawal comes from** (inside the account you chose): equities (every class outside the T2 group) at or
+  above target are sold as usual. Below target, short-term (T2) holdings there are sold first. More than *Don't sell
+  equities … below target* (Settings, default 10%, relative: with a 60% target, below 54%) they aren't sold at all:
+  T2 first, then the rest of the group. If the account can't raise it without equities, or holds no T2, the plan
+  says so and plans as usual, so pick another account.
+- **Yearly prompt:** each withdrawal marked *Withdrawn* is recorded with its date. The prompt shows the last one and
+  the past 12 months' total; with none in a year, it says a withdrawal is due and pre-fills one year of spending. A
+  *Default account for withdrawals* (Settings) is pre-selected – your or your tax specialist's choice; the app
+  doesn't optimise it.
+- **Refilling T2:** a shortfall beyond the band is topped up from the rest of the group in registered accounts, or
+  from equities above their band.
+- **Dashboard:** years of spending covered by T1 (its target), T2, T3, the whole portfolio, and in total.
 
 ## How the rebalancer works
 The plan comes from an optimiser (mixed-integer program, solved with HiGHS via SciPy) that weighs all possible trades
@@ -153,8 +286,8 @@ property). Holdings with no book value, and provider-managed ones, never count a
 sales and reminds you not to rebuy them – in any account, yours or your spouse's, DRIPs included – for 30 days.
 
 Always respected:
-- Each account funds its own buys; no account's cash goes negative; FX at the spot rate (you're told when an account
-  needs to convert currency before buying)
+- Each account funds its own buys; no account's cash goes negative; FX at the spot rate, plus your conversion fee if
+  you set one (you're told when an account needs to convert currency, and what it costs)
 - Taxable sells: **Never / Ask / Allow** (Settings). *Ask* plans without them and, if something is still outside its
   band, offers the alternative along with the gain it would realise. **Sell non-registered holdings at a loss
   without asking** (Settings, on by default) lets *Never* and *Ask* still sell a taxable holding that's at a loss,
@@ -177,7 +310,8 @@ The fields come pre-filled with the plan's numbers, so a trade that went exactly
   of Canada daily rate for the trade date (the last one published before it on weekends and holidays), which the CRA
   accepts. You can enter your own instead. It's stored on the trade and used for the realised gain; book value stays
   in the security's currency. If no rate can be found, the spot rate is used and you're told.
-- Cash still moves at the spot rate, since the brokerage's own conversion isn't known here.
+- Cash moves in the security's currency: a USD sale adds to the account's USD cash, a USD buy spends it first. Only
+  what has to be converted moves at the spot rate, since the brokerage's own conversion isn't known here.
 - After each trade, the rest of the plan is re-planned from the actual cash and holdings, so the last buy in each
   account is re-sized for you. If a buy cost slightly more than the cash recorded here (up to $1 or 0.5%), the cash is
   set to 0; a bigger gap means the cash balance is wrong, so you're asked to fix it on the Holdings page first.
@@ -193,7 +327,7 @@ The fields come pre-filled with the plan's numbers, so a trade that went exactly
   buy of the same ticker in the other.
 
 ## Not (yet) handled
-Tax-loss harvesting, asset location beyond security restrictions/priorities, cross-account transfers, and trades
+Tax-loss harvesting, asset location beyond buying orders by account type (no per-account exceptions), cross-account transfers, and trades
 placed outside the app (they aren't seen by the 30-day superficial-loss window).
 
 ## Installation
@@ -274,7 +408,8 @@ docker inspect portfolio_rebalancer --format '{{range .Mounts}}{{.Source}} -> {{
 ```
 
 ## Upgrading
-What changed in each release: [CHANGELOG.md](CHANGELOG.md).
+What changed in each release: [CHANGELOG.md](CHANGELOG.md). `main` holds the latest release, tagged `vX.Y.Z` (1.2.0
+is current); `develop` holds the work for the next one.
 
 Pull, rebuild and restart (`docker compose up -d --build` – the code is mounted into the container, but new
 library versions only arrive with a rebuild). Schema and data changes run automatically on startup (`migrations.py`, no Alembic) and are
@@ -284,6 +419,9 @@ safe to run repeatedly. **Back up `data/portfolio.db` first** – some steps can
 - Book values stored for registered accounts are cleared.
 - Unused columns are dropped (old per-user settings once copied to the first portfolio, `accounts.priority/notes`,
   `securities.is_public`). Needs SQLite 3.35+ (the Docker image has it); otherwise they're left in place, harmlessly.
+- From 1.1 to 1.2: Securities-page *Restricted* settings become buying orders and *Prioritized* is dropped (check
+  **Settings → Buying order**), pending redemptions are set to reinvest, and the first plan asks you to confirm every
+  typed price once.
 
 ## Development
 ```
@@ -293,7 +431,7 @@ python -m pytest tests/ -q
 ```
 Layout: `app.py` (routes), `models.py`, `migrations.py`, `rebalancer.py` (database ↔ optimiser), `services/`
 (`optimizer.py`, `prices.py`, `fx.py`, `portfolio.py`, `entry.py` for data entry, `money.py` for amount formatting,
-`db_guard.py` for the missing-database check),
+`price_review.py` for the check of typed prices, `groups.py` for asset class groups, `db_guard.py` for the missing-database check),
 `templates/`, `static/` (`app.css`, `app.js`), `tests/`.
 
 ## Dependencies

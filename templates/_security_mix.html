@@ -1,0 +1,34 @@
+{# Hybrid split + "New money" – shared by Add and Edit security. `sec` is the security or none. #}
+{% set rows = sec.allocations if sec else [] %}
+<details class="mix" data-mix {% if rows %}open{% endif %}>
+    <summary>Covers several asset classes (hybrid fund)</summary>
+    <p class="help">For one product that holds a mix, e.g. a private market fund that is 40% private equity, 35% private
+        infrastructure and 25% private credit. Every dollar in it counts toward each class by its share, so the
+        single asset class above isn't needed. Shares must total 100%. Leave empty for a normal security.</p>
+    <table class="mix-table">
+        <thead><tr><th>Asset class</th><th>Share (%)</th></tr></thead>
+        <tbody>
+        {% for n in range([4, rows|length + 1]|max) %}
+        {% set a = rows[n] if n < rows|length else none %}
+        <tr>
+            <td><input type="text" name="mix_class[]" list="ac-list" autocomplete="off" aria-label="Asset class {{ n + 1 }}" value="{{ a.asset_class.name if a else '' }}"></td>
+            <td><input type="text" inputmode="decimal" name="mix_pct[]" aria-label="Share {{ n + 1 }}" value="{{ '%g'|format(a.percentage) if a else '' }}"></td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    <p class="help">Each class needs a target (Targets page), or that slice counts as unwanted. Don't want to track one
+        separately? Add its share to another class, e.g. 75% private equity, 25% private credit.</p>
+</details>
+
+{% set st = (sec.buy_status if sec else none) or 'open' %}
+<div class="form-group" style="max-width: 26rem; margin-bottom: 1.5rem;">
+    <label for="buy_status">New money</label>
+    <select name="buy_status" id="buy_status">
+        <option value="open" {% if st == 'open' %}selected{% endif %}>Open: can be bought</option>
+        <option value="existing" {% if st == 'existing' %}selected{% endif %}>Top up existing positions only</option>
+        <option value="closed" {% if st == 'closed' %}selected{% endif %}>Closed: never buy</option>
+    </select>
+    <small class="help">For a product the provider is retiring. <em>Top up only</em> still buys it in accounts that already hold it,
+        up to the maximum above, but never starts a new position. What you hold is kept either way.</small>
+</div>

@@ -27,6 +27,7 @@
     <div class="wizard-foot">
         <a href="{{ url_for('dashboard') }}" class="btn btn-ghost">Go to dashboard</a>
         <form method="POST" action="{{ url_for('generate_rebalance') }}">
+            <input type="hidden" name="fresh" value="1">
             <button type="submit" class="btn btn-primary btn-lg" {% if not status.complete %}disabled{% endif %}>Generate rebalancing plan</button>
         </form>
     </div>

@@ -418,3 +418,22 @@ fieldset.migration .per-account-table td { vertical-align: middle; }
 fieldset.migration .per-account-table select { min-width: 12rem; }
 fieldset.migration .auto-preview { max-width: 26rem; margin: 0.6rem 0 0.25rem; }
 fieldset.migration .auto-preview th { font-weight: 500; }
+
+/* ---------- Hybrid split (security form) and typed-price check (Rebalance) ---------- */
+details.mix { border: 1px solid var(--line); border-radius: 10px; padding: 0.75rem 1.25rem; margin: 0 0 1.5rem; }
+details.mix summary { cursor: pointer; font-weight: 500; color: var(--ink-2); }
+details.mix .mix-table { max-width: 30rem; }
+details.mix .mix-table td { padding: 0.25rem 0.75rem 0.25rem 0; border: 0; }
+details.mix .mix-table th { padding-left: 0; }
+details.mix .mix-table td input { width: 100%; }
+details.mix .mix-table td:last-child { width: 7rem; }
+.price-review { border-left: 4px solid var(--warn); }
+.price-review .review-field { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 0.2rem; }
+.price-review .review-field input { width: 11rem; text-align: right; font-variant-numeric: tabular-nums; }
+
+/* Asset class groups */
+.pct-input { width: 7.5rem; text-align: right; }
+.order-picks { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.order-picks select { width: auto; min-width: 11rem; max-width: 100%; }
+.group-member td { color: var(--muted); font-size: 0.9rem; border-top: none; }
+.group-member td:first-child { padding-left: 2rem; }

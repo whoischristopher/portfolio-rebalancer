@@ -29,6 +29,8 @@
                 <label for="cash-{{ account.id }}" class="muted small">Cash</label>
                 <input type="number" step="0.01" id="cash-{{ account.id }}" name="cash_balance" value="{{ '%.2f'|format(account.cash_balance or 0) }}">
                 <span class="muted small">{{ account.currency }}</span>
+                <input type="number" step="0.01" id="cash-alt-{{ account.id }}" name="cash_alt" value="{{ '%.2f'|format(account.cash_alt or 0) }}" aria-label="{{ account.alt_currency }} cash">
+                <span class="muted small">{{ account.alt_currency }}</span>
                 <button type="submit" class="btn btn-ghost btn-sm">Save</button>
             </form>
             <button type="button" class="btn btn-primary btn-sm" data-toggle="#entry-{{ account.id }}">Add holdings</button>
@@ -58,11 +60,15 @@
                     {% if holding.security.is_managed %}<span class="badge badge-illiquid" title="Managed by a provider who trades inside it (e.g. direct indexing)">managed</span>{% endif %}
                     <span class="sub" title="{{ holding.security.name or '' }}">{{ holding.security.name or '' }}</span>
                 </td>
-                <td>{{ holding.security.asset_class.name if holding.security.asset_class else '—' }}</td>
+                <td>{{ holding.security.asset_class_label }}</td>
                 <td class="text-right num">{{ '{:,.4f}'.format(holding.quantity).rstrip('0').rstrip('.') }}</td>
                 <td class="text-right num">{% if holding.price %}{{ holding.price|money(holding.currency) }}{% else %}<span class="badge badge-warn">no price</span>{% endif %}</td>
                 <td class="text-right num"><strong>{{ holding.market_value_in_base_currency(exchange_rates)|money }}</strong>
-                    {% if holding.currency != base_currency %}<span class="sub">{{ holding.market_value|money(holding.currency) }}</span>{% endif %}</td>
+                    {% if holding.currency != base_currency %}<span class="sub">{{ holding.market_value|money(holding.currency) }}</span>{% endif %}
+                    {% if holding.limit_value is not none %}
+                        {% if holding.limit_room < 0.01 %}<span class="badge badge-warn" title="At or over its limit of {{ holding.limit_value|money(holding.currency) }} ({{ holding.broker_account_count }} broker account{{ 's' if holding.broker_account_count != 1 }} × {{ holding.security.account_limit|money(holding.currency) }}) – the plan won't add to it.{% if holding.security.buy_status in (none, 'open') %} Open another broker account for it, then raise the count on this holding.{% endif %}">at limit</span>
+                        {% else %}<span class="sub" title="Limit {{ holding.limit_value|money(holding.currency) }}: {{ holding.broker_account_count }} broker account{{ 's' if holding.broker_account_count != 1 }} × {{ holding.security.account_limit|money(holding.currency) }}">{{ holding.limit_room|money(holding.currency) }} room</span>{% endif %}
+                    {% endif %}</td>
                 {% if not account.is_registered %}
                 <td class="text-right num">
                     {% if holding.book_value is not none %}{{ holding.book_value|money(holding.currency) }}
@@ -80,8 +86,8 @@
             </tr>
             {% endfor %}
             <tr class="total-row">
-                <td colspan="4">Account total, including {{ (account.cash_balance or 0)|money(account.currency) }} cash</td>
-                <td class="text-right num">{{ (total_base + ((account.cash_balance or 0) * (exchange_rates.get(account.currency ~ '_TO_' ~ base_currency, 1.0) if account.currency != base_currency else 1.0)))|money }}</td>
+                <td colspan="4">Account total, including {{ (account.cash_balance or 0)|money(account.currency) }}{% if account.cash_alt %} + {{ account.cash_alt|money(account.alt_currency) }}{% endif %} cash</td>
+                <td class="text-right num">{{ (total_base + account.cash_in_base(base_currency, exchange_rates))|money }}</td>
                 <td colspan="{{ 1 if account.is_registered else 2 }}"></td>
             </tr>
         </tbody>

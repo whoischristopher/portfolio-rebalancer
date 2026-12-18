@@ -49,6 +49,34 @@ ADDED_COLUMNS = [
     ('rebalance_transactions', 'trade_date', 'DATE'),
     ('rebalance_transactions', 'fx_rate', 'FLOAT'),
     ('rebalance_transactions', 'fx_rate_source', 'VARCHAR(20)'),
+    # Per-account maximum allocation (managed products such as private equity / credit)
+    ('securities', 'account_limit', 'FLOAT'),
+    ('holdings', 'broker_accounts', 'INTEGER DEFAULT 1'),
+    # Products closed to new positions; age of typed prices (left NULL = unknown, so typed
+    # ones are asked about before the first plan after upgrading)
+    ('securities', 'buy_status', "VARCHAR(10) DEFAULT 'open'"),
+    ('securities', 'price_updated_at', 'DATETIME'),
+    ('holdings', 'valued_at', 'DATETIME'),
+    ('portfolios', 'manual_price_max_days', 'INTEGER DEFAULT 3'),
+    ('securities', 'portfolio_cap_pct', 'FLOAT'),
+    ('portfolios', 'buying_order_notice', 'TEXT'),
+    ('portfolios', 'fx_fee_tiers', 'TEXT'),
+    ('portfolios', 'spending_need', 'FLOAT'),
+    ('portfolios', 'spending_as_of', 'DATE'),
+    ('portfolios', 'spending_index_pct', 'FLOAT DEFAULT 2.0'),
+    ('portfolios', 'retirement_date', 'DATE'),
+    ('portfolios', 'tiers_lead_years', 'FLOAT DEFAULT 0.0'),
+    ('portfolios', 'external_cash_years', 'FLOAT'),
+    ('portfolios', 'planned_withdrawal', 'TEXT'),
+    ('allocation_group_members', 'min_years', 'FLOAT'),
+    ('portfolios', 'short_term_years', 'FLOAT'),
+    ('securities', 'short_term', 'BOOLEAN DEFAULT FALSE'),
+    ('accounts', 'cash_alt', 'FLOAT DEFAULT 0'),
+    ('portfolios', 'withdrawal_account_id', 'INTEGER'),
+    ('portfolios', 'equity_floor_pct', 'FLOAT DEFAULT 10'),
+    # Earmarked redemption proceeds
+    ('pending_redemptions', 'reinvest', 'BOOLEAN DEFAULT TRUE'),
+    ('rebalance_transactions', 'awaiting_redemption', 'BOOLEAN DEFAULT FALSE'),
 ]
 
 # Tables scoped to a portfolio. Those with a user_id column are backfilled from it.
@@ -88,7 +116,26 @@ def run_all():
     add_portfolio_indexes()
     clear_registered_book_values()
     backfill_trade_dates()
+    convert_security_preferences()    # after the portfolio steps: it works per portfolio
+    convert_member_years()
     drop_dead_columns()               # last: earlier steps may still read these
+
+
+def convert_member_years():
+    """Spending tiers v1 set a minimum in years on a group class; v2 tags short-term securities
+    and keeps the years on the portfolio. The class's securities get the tag."""
+    from models import AllocationGroupMember, Portfolio, Security
+    rows = AllocationGroupMember.query.filter(AllocationGroupMember.min_years.isnot(None)).all()
+    for m in rows:
+        P = db.session.get(Portfolio, m.group.portfolio_id)
+        if P is not None and not P.short_term_years:
+            P.short_term_years = m.min_years
+        for s in Security.query.filter_by(portfolio_id=m.group.portfolio_id, asset_class_id=m.asset_class_id):
+            s.short_term = True
+        m.min_years = None
+    if rows:
+        db.session.commit()
+        log.info('Migrated: %d minimum(s) in years of spending to short-term tags', len(rows))
 
 
 # --------------------------------------------------------------------------- #
@@ -302,6 +349,116 @@ def backfill_trade_dates():
     if rows:
         db.session.commit()
         log.info('Migrated: set trade date on %d previously executed trade(s)', len(rows))
+
+
+def convert_security_preferences():
+    """Turn the old Securities-page settings (SecurityPreference) into buying orders, then
+    delete them. Per portfolio, with a note of what was done (Portfolio.buying_order_notice):
+
+    * Restricted (only these accounts), in a class on its own: the class gets a buying order
+      for every account type it has. Each type lists the class's securities allowed in at
+      least one account of that type, most held in that type first (then in the portfolio,
+      then by ticker) – close to what topping up chose before. A security allowed in only
+      some accounts of a type is now allowed in all of them (noted).
+    * Restricted, in a class that's in a group: taken off the group's order for account
+      types where no account allowed it.
+    * Prioritized: dropped (noted). Unrestricted: nothing to convert.
+    A class that already has a buying order of its own is left as it is."""
+    import json
+    from models import (Account, AllocationGroupMember, ClassAccountPreference, GroupAccountPreference, Portfolio,
+                        Security, SecurityPreference)
+    if 'security_preferences' not in inspect(db.engine).get_table_names():
+        return
+    rows = SecurityPreference.query.all()
+    if not rows:
+        return
+    by_portfolio: dict[int, list] = {}
+    for r in rows:
+        by_portfolio.setdefault(r.portfolio_id, []).append(r)
+    for pid, prefs in by_portfolio.items():
+        portfolio = db.session.get(Portfolio, pid) if pid is not None else None
+        if portfolio is None:
+            continue
+        accounts = Account.query.filter_by(portfolio_id=pid).all()
+        type_of = {a.id: (a.account_type or '').strip() or 'Other' for a in accounts}
+        types = sorted(set(type_of.values()))
+        accounts_of = {t: [a for a in accounts if type_of[a.id] == t] for t in types}
+        value = {}
+        for a in accounts:
+            for h in a.holdings:
+                v = h.quantity * (h.security.last_price or h.price or 0.0)
+                value[(type_of[a.id], h.security_id)] = value.get((type_of[a.id], h.security_id), 0.0) + v
+                value[(None, h.security_id)] = value.get((None, h.security_id), 0.0) + v
+        restricted = {r.security_id: {i for i in ((r.account_config or {}).get('allowed') or []) if i in type_of}
+                      for r in prefs if r.restriction_type == 'restricted_to_accounts' and r.security is not None}
+        prioritized = sorted(r.security.ticker for r in prefs
+                             if r.restriction_type == 'prioritized_accounts' and r.security is not None)
+        group_of = {m.asset_class_id: m.group for m in AllocationGroupMember.query.all()
+                    if m.group is not None and m.group.portfolio_id == pid}
+        notes = []
+
+        def partly(sec, allowed, t):
+            names = [a.name for a in accounts_of[t] if a.id in allowed]
+            if names and len(names) < len(accounts_of[t]):
+                notes.append(f'{sec.ticker} was allowed in only some {t} accounts ({", ".join(names)}); a buying order '
+                             f'is per account type, so it can now be bought in every {t} account.')
+
+        classes = {}
+        for sec_id in restricted:
+            sec = db.session.get(Security, sec_id)
+            if sec is not None and sec.asset_class_id is not None:
+                classes.setdefault(sec.asset_class_id, []).append(sec)
+        for k, secs in sorted(classes.items()):
+            group = group_of.get(k)
+            if group is not None:
+                for sec in secs:
+                    allowed = restricted[sec.id]
+                    for t in types:
+                        if not any(a.id in allowed for a in accounts_of[t]):
+                            gone = GroupAccountPreference.query.filter_by(group_id=group.id, account_type=t,
+                                                                          security_id=sec.id).all()
+                            for g in gone:
+                                db.session.delete(g)
+                                notes.append(f'{sec.ticker} was restricted to other accounts, so it was taken off '
+                                             f'{group.name}\'s buying order for {t} accounts.')
+                        else:
+                            partly(sec, allowed, t)
+                db.session.flush()
+                for t in types:                                     # close the gaps in the ranks
+                    left = GroupAccountPreference.query.filter_by(group_id=group.id, account_type=t) \
+                                                       .order_by(GroupAccountPreference.rank).all()
+                    for n, g in enumerate(left, 1):
+                        g.rank = -n
+                    db.session.flush()
+                    for g in left:
+                        g.rank = -g.rank
+                continue
+            ac = secs[0].asset_class
+            if ac.buying_order:
+                continue
+            members = [s for s in Security.query.filter_by(portfolio_id=pid, asset_class_id=k).all()
+                       if s.buy_status != 'closed']
+            lines = []
+            for t in types:
+                ok = [s for s in members if s.id not in restricted
+                      or any(a.id in restricted[s.id] for a in accounts_of[t])]
+                ok.sort(key=lambda s: (-value.get((t, s.id), 0.0), -value.get((None, s.id), 0.0), s.ticker))
+                for n, s in enumerate(ok, 1):
+                    db.session.add(ClassAccountPreference(asset_class_id=k, account_type=t, rank=n, security_id=s.id))
+                lines.append(f'{t}: ' + (', then '.join(s.ticker for s in ok) if ok else 'nothing'))
+                for s in secs:
+                    partly(s, restricted[s.id], t)
+            notes.insert(0, f'{ac.name} (from the restriction on {", ".join(sorted(s.ticker for s in secs))}): '
+                            + '; '.join(lines) + '.')
+        if prioritized:
+            notes.append(f'The Prioritized setting on {", ".join(prioritized)} no longer exists and was dropped.')
+        for r in prefs:
+            db.session.delete(r)
+        if notes:
+            old = json.loads(portfolio.buying_order_notice) if portfolio.buying_order_notice else []
+            portfolio.buying_order_notice = json.dumps(old + notes)
+        log.info('Migrated: converted %d security preference(s) of portfolio %s into buying orders', len(prefs), pid)
+    db.session.commit()
 
 
 def drop_dead_columns():

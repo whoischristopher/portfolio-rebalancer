@@ -3,7 +3,7 @@
 
 {% block content %}
 {% set cash_total = namespace(v=0) %}
-{% for a in accounts %}{% set cash_total.v = cash_total.v + ((a.cash_balance or 0) * (exchange_rates.get(a.currency ~ '_TO_' ~ base_currency, 1.0) if a.currency != base_currency else 1.0)) %}{% endfor %}
+{% for a in accounts %}{% set cash_total.v = cash_total.v + a.cash_in_base(base_currency, exchange_rates) %}{% endfor %}
 
 <div class="page-head">
     <div>
@@ -12,7 +12,7 @@
     </div>
     {% if status.complete %}
     <div class="page-actions">
-        <form method="POST" action="{{ url_for('generate_rebalance') }}"><button type="submit" class="btn btn-primary">Generate rebalancing plan</button></form>
+        <form method="POST" action="{{ url_for('generate_rebalance') }}"><input type="hidden" name="fresh" value="1"><button type="submit" class="btn btn-primary">Generate rebalancing plan</button></form>
     </div>
     {% endif %}
 </div>
@@ -57,6 +57,36 @@
 </div>
 {% endif %}
 
+{% if spending %}
+<div class="card" id="spending-tiers">
+    <div class="card-head"><div><h2>Spending tiers</h2>
+        <p class="card-sub">{{ spending.need|money(none, 0) }} a year today.
+        {% if spending.active %}T2 minimum active.{% else %}T2 minimum applies from {{ spending.starts }}.{% endif %}
+        {% if spending.retirement_date %}Withdrawals start {{ spending.retirement_date }}.{% endif %}</p></div>
+        <a href="{{ url_for('settings', _anchor='spending') }}" class="btn btn-ghost btn-sm">Settings</a></div>
+    <div class="stats">
+        <div>
+            <div class="stat-label">T1 external cash target</div>
+            <div class="stat-value num">{% if spending.external_target %}{{ spending.external_target|money(none, 0) }} <small>{{ '%g'|format(spending.external_years) }} yr, outside the portfolio</small>{% else %}<small>Not set</small>{% endif %}</div>
+        </div>
+        <div>
+            <div class="stat-label">T2 short-term{% if spending.t2_tickers %} ({{ spending.t2_tickers|join(', ') }}){% endif %}</div>
+            <div class="stat-value num">{% if spending.t2_minimum %}{{ (spending.t2_held or 0)|money(none, 0) }} <small>of {{ spending.t2_minimum|money(none, 0) }} needed ({{ '%g'|format(spending.t2_years) }} yr)</small>{% else %}<small>Not set</small>{% endif %}</div>
+        </div>
+        <div>
+            <div class="stat-label">T3 broad{% if spending.t2_group %} (rest of {{ spending.t2_group }}){% endif %}</div>
+            <div class="stat-value num">{% if spending.t3_held is not none %}{{ spending.t3_held|money(none, 0) }}{% else %}<small>—</small>{% endif %}</div>
+        </div>
+    </div>
+    {% set need = spending.need %}
+    {% set y1 = spending.external_years or 0 %}{% set y2 = (spending.t2_held or 0) / need %}{% set y3 = (spending.t3_held or 0) / need %}{% set yp = total_value / need %}
+    <p class="small" style="padding: 0 1.5rem;" id="years-covered"><strong>Years of spending covered:</strong>
+        T1 {{ '%.1f'|format(y1) }} (target, not tracked) · T2 {{ '%.1f'|format(y2) }} · T3 {{ '%.1f'|format(y3) }} ·
+        whole portfolio {{ '%.1f'|format(yp) }} · <strong>total {{ '%.1f'|format(y1 + yp) }}</strong> (T1 target + portfolio)</p>
+    {% for p in spending.problems %}<p class="small" style="color: var(--danger); padding: 0 1.5rem;">{{ p }}</p>{% endfor %}
+</div>
+{% endif %}
+
 {% if allocation_rows %}
 {# Drift chart: every target sits on the centre line; bars grow left (under) or right (over)
    in percentage points. The band is in points too, so it's the same width on every row –
@@ -78,7 +108,7 @@
         {% set diff = r.current - r.target %}
         {% set outside = (diff|abs) > band + 1e-9 %}
         <div class="alloc-row">
-        <div class="alloc-name">{{ r.name }}<span class="sub num">{{ r.value|money(none, 0) }}</span></div>
+        <div class="alloc-name">{{ r.name }}<span class="sub num">{{ r.value|money(none, 0) }}</span>{% for m in r.members %}<span class="sub num">{{ m.name }} {{ '%.1f'|format(m.current) }}%</span>{% endfor %}</div>
         <div class="track" role="img" aria-label="{{ r.name }}: {{ '%+.2f'|format(diff) }} points from its {{ '%g'|format(r.target) }}% target{{ ', outside the band' if outside }}">
             <div class="track-band" style="left: {{ 50 - band * half }}%; width: {{ band * half * 2 }}%;"></div>
             <div class="track-fill {{ 'outside' if outside else 'within' }}"
@@ -116,7 +146,7 @@
                 <td><a href="{{ url_for('holdings') }}#account-{{ account.id }}"><strong>{{ account.name }}</strong></a></td>
                 <td>{{ account.account_type or '—' }} {% if account.is_registered %}<span class="badge badge-accent">Registered</span>{% endif %}</td>
                 <td class="text-right num">{{ account.holdings|length }}</td>
-                <td class="text-right num">{{ (account.cash_balance or 0)|money(account.currency) }}</td>
+                <td class="text-right num">{{ (account.cash_balance or 0)|money(account.currency) }}{% if account.cash_alt %}<br><span class="small">{{ account.cash_alt|money(account.alt_currency) }}</span>{% endif %}</td>
                 <td class="text-right num">{{ account.total_value_in_base_currency(exchange_rates)|money }}</td>
             </tr>
             {% endfor %}

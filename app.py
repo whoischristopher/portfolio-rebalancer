@@ -30,7 +30,10 @@ app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 
 db.init_app(app)
 
-from models import User, Portfolio, Account, Holding, Security, SecurityPreference, BOOK_VALUE_STALE_DAYS
+from models import User, Portfolio, Account, Holding, Security, BOOK_VALUE_STALE_DAYS
+from models import (BUY_OPEN, BUY_STATUSES, AllocationGroup, AllocationGroupMember, ClassAccountPreference,
+                    GroupAccountPreference, PlanOverride, Withdrawal)
+from models import SecurityAllocation
 from models import Target, AssetClass, ExchangeRate, RebalanceTransaction, PendingRedemption
 import migrations
 from auth import auth_bp, init_oauth
@@ -39,9 +42,10 @@ from services.portfolio import calculate_portfolio_allocation
 from services.prices import (
     PriceSheetError, fetch_prices_from_user_sheet, match_prices_across_portfolios, set_security_price,
     sheet_coverage, sheet_name_for, sheet_rows_for,
-    same_security_elsewhere,
+    reuse_price_elsewhere,
 )
 from rebalancer import generate_plan
+from services.spending import summary as spending_summary
 from services.db_guard import check_database_present
 from services.money import fmt_money
 from services.entry import (
@@ -49,6 +53,10 @@ from services.entry import (
     parse_holding_rows, registered_flag, resolve_security, save_holding_rows, find_security, suggest_currency,
     upsert_holding,
 )
+from services.groups import (account_type_key, class_order_warnings, class_types_to_show, group_warnings,
+                             grouped_class_ids, groups_of, planning_rows, save_class_order, save_group, single_targets,
+                             total_target, types_to_show)
+from services.price_review import apply_review, describe, due_items, max_age_days
 from services.fx import BocRateError, boc_rate, convert_to_base
 
 for handler in logging.root.handlers[:]:
@@ -154,6 +162,8 @@ def _inject_portfolios():
                 'stale': prices_stale(current_user),
                 'minutes': current_user.price_refresh_minutes if current_user.price_refresh_minutes is not None else 15,
                 'gaps': price_sheet_gaps(current_user) if request.endpoint in _SHEET_GAP_PAGES else None,
+                # Typed prices/values to check; the Rebalance page has the form itself.
+                'review_due': len(due_items(current_portfolio())) if request.endpoint in ('dashboard', 'holdings') else 0,
             }}
 
 
@@ -186,19 +196,18 @@ def setup_status(P):
     checklist and the quick-start wizard."""
     accounts = Account.query.filter_by(portfolio_id=P.id).all()
     holdings = [h for a in accounts for h in a.holdings]
-    targets = Target.query.filter_by(portfolio_id=P.id).all()
-    total_target = sum(t.target_percentage for t in targets)
+    total = total_target(P)
     unpriced = sorted({h.security.ticker for h in holdings if not (h.security and h.security.last_price)})
     steps = [
         {'key': 'accounts', 'label': 'Add your accounts', 'done': bool(accounts),
          'detail': f'{len(accounts)} account{"s" if len(accounts) != 1 else ""}'},
         {'key': 'holdings', 'label': 'Enter holdings and cash', 'done': bool(holdings) or
-         any((a.cash_balance or 0) > 0 for a in accounts),
+         any((a.cash_balance or 0) > 0 or (a.cash_alt or 0) > 0 for a in accounts),
          'detail': f'{len(holdings)} holding{"s" if len(holdings) != 1 else ""}'},
         {'key': 'prices', 'label': 'Price every security', 'done': bool(holdings) and not unpriced,
          'detail': ('Missing: ' + ', '.join(unpriced[:6])) if unpriced else 'All priced'},
-        {'key': 'targets', 'label': 'Set target allocation', 'done': bool(targets) and abs(total_target - 100) < 0.01,
-         'detail': f'Targets add up to {total_target:g}%'},
+        {'key': 'targets', 'label': 'Set target allocation', 'done': abs(total - 100) < 0.01,
+         'detail': f'Targets add up to {total:g}%'},
     ]
     return {'steps': steps, 'complete': all(s['done'] for s in steps),
             'done_count': sum(s['done'] for s in steps)}
@@ -219,27 +228,45 @@ def index():
 def dashboard():
     P = current_portfolio()
     accounts = _p_accounts()
-    targets = Target.query.filter_by(portfolio_id=P.id).all()
     exchange_rates = get_exchange_rates(P)
     allocation, allocation_pct, total_value = calculate_portfolio_allocation(P, exchange_rates)
     return render_template(
         'dashboard.html',
         user=current_user,
         accounts=accounts,
-        targets=targets,
         total_value=total_value,
         allocation=allocation,
         allocation_pct=allocation_pct,
         exchange_rates=exchange_rates,
         base_currency=P.base_currency,
         status=setup_status(P),
-        allocation_rows=sorted([
-            {'name': t.asset_class.name, 'current': allocation_pct.get(t.asset_class_id, 0.0),
-             'target': t.target_percentage, 'value': allocation.get(t.asset_class_id, 0.0)}
-            for t in targets], key=lambda r: -r['target']),
+        allocation_rows=sorted(planning_rows(P, allocation, allocation_pct), key=lambda r: -r['target']),
         band=P.balanced_threshold if P.balanced_threshold is not None else 0.5,
         plan=_plan_summary(),
+        spending=_spending_with_holdings(P, exchange_rates),
     )
+
+
+def _spending_with_holdings(P, fx):
+    """The spending-tier summary plus what's held in T2 (tagged) and T3 (rest of the group)."""
+    out = spending_summary(P)
+    if out is None:
+        return None
+    from services.spending import t2_group
+    g, tagged, _ = t2_group(P)
+    out['t2_held'] = out['t3_held'] = None
+    if g is not None:
+        base = P.base_currency or 'CAD'
+        ids, t2 = {m.asset_class_id for m in g.members}, {s.id for s in tagged}
+        out['t2_held'] = out['t3_held'] = 0.0
+        for a in P.accounts:
+            for h in a.holdings:
+                s = h.security
+                if s is None or s.is_hybrid or s.asset_class_id not in ids or not s.last_price:
+                    continue
+                v = convert_to_base(h.quantity * s.last_price, s.currency or base, base, fx)
+                out['t2_held' if s.id in t2 else 't3_held'] += v
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -309,6 +336,11 @@ def delete_account(account_id):
     PendingRedemption.query.filter_by(account_id=account.id).delete()
     from models import SecurityReplacement
     SecurityReplacement.query.filter_by(account_id=account.id).delete()
+    PlanOverride.query.filter_by(account_id=account.id).delete()
+    Withdrawal.query.filter_by(account_id=account.id).update({'account_id': None})
+    P = account.portfolio
+    if P is not None and P.withdrawal_account_id == account.id:
+        P.withdrawal_account_id = None
     db.session.delete(account)
     db.session.commit()
     flash(f'Account "{account.name}" deleted successfully', 'success')
@@ -319,9 +351,18 @@ def delete_account(account_id):
 @login_required
 def update_cash_balance(account_id):
     account = _get(Account, account_id)
-    cash_balance = request.form.get('cash_balance')
-    if cash_balance:
-        account.cash_balance = float(cash_balance)
+    try:
+        cash = parse_amount(request.form.get('cash_balance'), 'Cash balance')
+        alt = parse_amount(request.form.get('cash_alt'), f'{account.alt_currency} cash') \
+            if 'cash_alt' in request.form else None
+    except EntryError as exc:
+        flash(str(exc), 'error')
+        return redirect(url_for('holdings'))
+    if cash is not None or alt is not None:
+        if cash is not None:
+            account.cash_balance = cash
+        if alt is not None:
+            account.cash_alt = alt
         db.session.commit()
         flash(f'Updated cash balance for {account.name}', 'success')
     return redirect(url_for('holdings'))
@@ -410,7 +451,10 @@ def edit_holding(holding_id):
     holding = _get(Holding, holding_id)
     if request.method == 'POST':
         holding.account_id = _get(Account, request.form.get('account_id')).id
-        holding.quantity = float(request.form.get('quantity', 0))
+        quantity = float(request.form.get('quantity', 0))
+        if quantity != holding.quantity:
+            holding.valued_at = datetime.utcnow()
+        holding.quantity = quantity
         sec = _get(Security, request.form.get('security_id'))
         holding.security_id = sec.id
         new_price = float(request.form.get('price') or 0)
@@ -418,6 +462,10 @@ def edit_holding(holding_id):
             set_security_price(sec, new_price)           # one price per security
         holding.price = sec.last_price or new_price
         holding.notes = request.form.get('notes')
+        try:
+            holding.broker_accounts = max(1, int(request.form.get('broker_accounts') or 1))
+        except ValueError:
+            holding.broker_accounts = 1
         book_value = request.form.get('book_value', '').strip()
         target = db.session.get(Account, holding.account_id)
         new_bv = float(book_value) if (book_value and not target.is_registered) else None
@@ -694,10 +742,11 @@ def setup_targets():
     P = current_portfolio()
     if request.method == 'POST':
         existing = {t.asset_class_id: t for t in Target.query.filter_by(portfolio_id=P.id).all()}
+        grouped = grouped_class_ids(P)            # their target is the group's (Settings)
         try:
             for ac in _p_asset_classes():
                 raw = request.form.get(f't_{ac.id}')
-                if raw is None:
+                if raw is None or ac.id in grouped:
                     continue
                 pct = parse_amount(raw, f'Target for {ac.name}', minimum=0)
                 t = existing.get(ac.id)
@@ -714,6 +763,8 @@ def setup_targets():
                     continue
                 from services.entry import find_or_create_asset_class
                 ac = find_or_create_asset_class(P, name)
+                if ac.id in grouped:
+                    raise EntryError(f'{ac.name} is part of a group, which has the target. Change it in Settings.')
                 pct = parse_amount(raw, f'Target for {ac.name}', minimum=0) or 0.0
                 t = Target.query.filter_by(portfolio_id=P.id, asset_class_id=ac.id).first()
                 if t:
@@ -726,7 +777,7 @@ def setup_targets():
             db.session.rollback()
             flash(str(exc), 'error')
             return redirect(url_for('setup_targets'))
-        total = sum(t.target_percentage for t in Target.query.filter_by(portfolio_id=P.id).all())
+        total = total_target(P)
         if abs(total - 100) > 0.01:
             flash(f'Targets saved, but they add up to {total:g}% – they need to total 100% before you rebalance.',
                   'warning')
@@ -737,10 +788,12 @@ def setup_targets():
     _, alloc_pct, total_value = calculate_portfolio_allocation(P, fx)
     targets = {t.asset_class_id: t.target_percentage for t in Target.query.filter_by(portfolio_id=P.id).all()}
     rows = [{'ac': ac, 'current': alloc_pct.get(ac.id, 0.0), 'target': targets.get(ac.id),
-             'n_securities': len(ac.securities)}
-            for ac in _p_asset_classes()]
+             'n_securities': len({s.id for s in ac.securities if not s.is_hybrid}
+                                 | {a.security_id for a in ac.allocations})}
+            for ac in _p_asset_classes() if ac.id not in grouped_class_ids(P)]
     rows.sort(key=lambda r: -r['current'])
-    return render_template('setup_targets.html', step='targets', rows=rows, total_value=total_value,
+    return render_template('setup_targets.html', step='targets', rows=rows,
+                           groups=[r for r in planning_rows(P, None, alloc_pct) if r['group_id']], total_value=total_value,
                            base_currency=P.base_currency, status=setup_status(P))
 
 
@@ -791,12 +844,22 @@ def _sheet_name(user, ticker):
 @app.route('/targets')
 @login_required
 def targets():
+    P = current_portfolio()
+    grouped = grouped_class_ids(P)
     return render_template(
         'targets.html',
-        targets=Target.query.filter_by(portfolio_id=current_portfolio().id).all(),
+        targets=single_targets(P),
+        groups=[r for r in planning_rows(P) if r['group_id']],
+        total=total_target(P),
         accounts=_p_accounts(),
-        asset_classes=_p_asset_classes(),
+        asset_classes=[ac for ac in _p_asset_classes() if ac.id not in grouped],
     )
+
+
+def _grouped_class_refused():
+    db.session.rollback()
+    flash('That asset class is part of a group, which has the target. Change it in Settings, Asset class groups.', 'error')
+    return redirect(url_for('targets'))
 
 
 @app.route('/targets/update', methods=['POST'])
@@ -819,6 +882,8 @@ def update_targets():
             asset_class_id = ac.id
         else:
             asset_class_id = _get(AssetClass, asset_class_id).id
+        if asset_class_id in grouped_class_ids(P):
+            return _grouped_class_refused()
         db.session.add(Target(
             user_id=current_user.id,
             portfolio_id=P.id,
@@ -829,7 +894,10 @@ def update_targets():
         flash('Target added successfully!', 'success')
     elif action == 'update':
         target = _get(Target, request.form.get('target_id'))
-        target.asset_class_id = _get(AssetClass, request.form.get('asset_class_id')).id
+        ac_id = _get(AssetClass, request.form.get('asset_class_id')).id
+        if ac_id in grouped_class_ids(P):
+            return _grouped_class_refused()
+        target.asset_class_id = ac_id
         target.target_percentage = float(request.form.get('percentage', 0))
         db.session.commit()
         flash('Target updated successfully!', 'success')
@@ -855,7 +923,6 @@ def securities():
         .order_by(AssetClass.name.asc(), Security.ticker.asc())
         .all()
     )
-    prefs = SecurityPreference.query.filter_by(portfolio_id=P.id).all()
     # Phase-outs: which securities each one is moving into, across accounts.
     phase_targets = {}
     phasing = [s for s in all_securities if s.is_phasing_out]
@@ -863,21 +930,14 @@ def securities():
         from rebalancer import _buy_levels, replacement_map
         accounts = _p_accounts()
         levels = _buy_levels(P, accounts, all_securities)
-        pref_map = {p.security_id: p for p in prefs}
         for s in phasing:
-            m = replacement_map(P, s, accounts, all_securities, levels, pref_map)
+            m = replacement_map(P, s, accounts, all_securities, levels)
             phase_targets[s.id] = sorted({new.ticker for new, problem in m.values() if new and not problem})
     return render_template(
         'securities.html',
         securities=all_securities,
         phase_targets=phase_targets,
-        preferences={p.security_id: p for p in prefs},
-        accounts=_p_accounts(),
-        restriction_types=[
-            ('unrestricted', 'Unrestricted - Can be held in any account'),
-            ('restricted_to_accounts', 'Restricted - Only specific accounts allowed'),
-            ('prioritized_accounts', 'Prioritized - Prefer certain accounts over others'),
-        ],
+        buy_where=_buy_where(P),
         asset_classes=_p_asset_classes(),
     )
 
@@ -888,11 +948,15 @@ def add_security():
     P = current_portfolio()
     if request.method == 'POST':
         ticker = request.form.get('ticker', '').strip()
-        asset_class_id = _asset_class_from_form()
-        if not ticker:
+        mix, problem = _mix_from_form()
+        asset_class_id = max(mix, key=mix.get) if mix else _asset_class_from_form()
+        if problem:
+            db.session.rollback()          # the lookups may have created a class
+            flash(problem, 'error')
+        elif not ticker:
             flash('Ticker is required', 'error')
         elif not asset_class_id:
-            flash('Asset class is required', 'error')
+            flash('Choose an asset class, or enter a split across several.', 'error')
         elif _ticker_taken(P.id, ticker):
             flash(f'{ticker} is already in this portfolio.', 'error')
         else:
@@ -905,17 +969,108 @@ def add_security():
                 auto_update_price=request.form.get('auto_update_price') == 'on',
                 is_illiquid=request.form.get('is_illiquid') == 'on',
                 is_managed=request.form.get('is_managed') == 'on',
+                account_limit=_account_limit_from_form(),
+                portfolio_cap_pct=_cap_from_form(),
+                short_term=request.form.get('short_term') == 'on',
+                buy_status=_buy_status_from_form(BUY_OPEN),
             )
             db.session.add(sec)
             db.session.flush()
+            _apply_mix(sec, mix)
             if request.form.get('price'):
                 set_security_price(sec, float(request.form['price']))
             else:   # same listing already priced in another of your portfolios → reuse it
-                sec.last_price = next((o.last_price for o in same_security_elsewhere(sec) if o.last_price), None)
+                reuse_price_elsewhere(sec)
             db.session.commit()
             flash(f'Security {ticker} added.', 'success')
+            for w in _mix_warnings(sec):
+                flash(w, 'warning')
             return redirect(url_for('securities'))
     return render_template('add_security.html', asset_classes=_p_asset_classes())
+
+
+def _account_limit_from_form():
+    """Per-account maximum allocation from the security form: a positive amount, or None
+    (blank / zero / not a number = no limit)."""
+    try:
+        v = float((request.form.get('account_limit') or '').replace(',', '').strip())
+    except ValueError:
+        return None
+    return v if v > 0 else None
+
+
+def _cap_from_form():
+    """Maximum share of the portfolio from the security form: 0–100 %, or None for no cap."""
+    try:
+        v = float((request.form.get('portfolio_cap_pct') or '').replace('%', '').strip())
+    except ValueError:
+        return None
+    return v if 0 <= v <= 100 else None
+
+
+def _buy_status_from_form(current):
+    v = request.form.get('buy_status')
+    return v if v in BUY_STATUSES else (current or BUY_OPEN)
+
+
+def _mix_from_form():
+    """Hybrid split from the security form (mix_class[] / mix_pct[]).
+    Returns ({asset_class_id: percentage}, error or None). An empty dict means a plain
+    security; None means the form had no such fields (leave the split alone)."""
+    if 'mix_class[]' not in request.form:
+        return None, None
+    from services.entry import find_or_create_asset_class
+    mix = {}
+    try:
+        for name, raw in zip(request.form.getlist('mix_class[]'), request.form.getlist('mix_pct[]')):
+            name = name.strip()
+            pct = parse_amount((raw or '').replace('%', ''), f'Share of {name or "asset class"}', minimum=0)
+            if not name and not pct:
+                continue
+            if not name:
+                raise EntryError(f'Choose an asset class for the {pct:g}% share.')
+            if not pct:
+                raise EntryError(f'Enter the share of {name}, or clear the row.')
+            ac = find_or_create_asset_class(current_portfolio(), name)
+            mix[ac.id] = mix.get(ac.id, 0.0) + pct
+    except EntryError as exc:
+        return None, str(exc)
+    if mix and not abs(sum(mix.values()) - 100) <= 0.01:
+        return None, f'The shares add up to {sum(mix.values()):g}% – they need to total 100%.'
+    return mix, None
+
+
+def _apply_mix(security, mix):
+    """Store the split. One class at 100% is just a plain security in that class."""
+    if mix is None:
+        return
+    if mix:
+        security.asset_class_id = max(mix, key=mix.get)
+    wanted = mix if len(mix) > 1 else {}
+    existing = {a.asset_class_id: a for a in security.allocations}
+    for ac_id, row in existing.items():
+        if ac_id not in wanted:
+            security.allocations.remove(row)
+    for ac_id, pct in wanted.items():
+        if ac_id in existing:
+            existing[ac_id].percentage = pct
+        else:
+            security.allocations.append(SecurityAllocation(asset_class_id=ac_id, percentage=pct))
+    db.session.flush()
+
+
+def _mix_warnings(security):
+    """A slice without a target counts as a 0% target, which holds back buying – say so now."""
+    if not security.is_hybrid:
+        return []
+    targeted = ({t.asset_class_id for t in Target.query.filter_by(portfolio_id=security.portfolio_id).all()}
+                | grouped_class_ids(security.portfolio))
+    missing = [a.asset_class.name for a in security.allocations if a.asset_class_id not in targeted]
+    if not missing:
+        return []
+    return [f'{" and ".join(missing)} {"have" if len(missing) > 1 else "has"} no target, so the rebalancer treats '
+            f'that part of {security.ticker} as unwanted. Set a target for it on the Targets page, or count that '
+            'share under another asset class.']
 
 
 def _asset_class_from_form():
@@ -946,8 +1101,16 @@ def edit_security(security_id):
         if not ticker or _ticker_taken(security.portfolio_id, ticker, exclude_id=security.id):
             flash(f'{ticker or "Ticker"} is missing or already in this portfolio.', 'error')
             return redirect(url_for('edit_security', security_id=security.id))
-        new_class = _asset_class_from_form() or security.asset_class_id
-        plan, problem = _migration_from_form(security, new_class)
+        mix, problem = _mix_from_form()
+        new_class = max(mix, key=mix.get) if mix else (_asset_class_from_form() or security.asset_class_id)
+        plan = None
+        if not problem:
+            plan, problem = _migration_from_form(security, new_class)
+        hybrid = len(mix) > 1 if mix is not None else security.is_hybrid
+        if not problem and hybrid and (plan['default'] or plan['auto'] or _predecessors(security)
+                                       or any(v != 'keep' for v in plan['accounts'].values())):
+            problem = (f'{security.ticker} can\'t be part of a phase-out while it covers several asset classes: '
+                       'a phase-out swaps like for like. To stop buying a security, use "New money" instead.')
         if problem:
             db.session.rollback()          # the asset-class lookup may have created a class
             flash(problem, 'error')
@@ -955,15 +1118,26 @@ def edit_security(security_id):
         security.ticker = ticker
         security.name = request.form.get('name')
         security.asset_class_id = new_class
+        _apply_mix(security, mix)
         _apply_migration_plan(security, plan)
         security.currency = request.form.get('currency', 'CAD')
         security.auto_update_price = request.form.get('auto_update_price') == 'on'
         security.is_illiquid = request.form.get('is_illiquid') == 'on'
         security.is_managed = request.form.get('is_managed') == 'on'
-        if request.form.get('price'):
-            set_security_price(security, float(request.form['price']))
+        security.account_limit = _account_limit_from_form()
+        if 'portfolio_cap_pct' in request.form:
+            security.portfolio_cap_pct = _cap_from_form()
+        security.short_term = request.form.get('short_term') == 'on'
+        security.buy_status = _buy_status_from_form(security.buy_status)
+        price = float(request.form.get('price') or 0)
+        # The form always posts the price it showed (4 decimals): only a different one is a
+        # new price – saving some other field doesn't mean the price was checked today.
+        if price > 0 and (not security.last_price or price != round(security.last_price, 4)):
+            set_security_price(security, price)
         db.session.commit()
         flash(f'Security {security.ticker} updated successfully.', 'success')
+        for w in _mix_warnings(security):
+            flash(w, 'warning')
         for w in _migration_warnings(security):
             flash(w, 'warning')
         return redirect(url_for('securities'))
@@ -980,7 +1154,7 @@ def edit_security(security_id):
         auto_preview=_auto_preview(security, accounts),
         replacement_options=[s for s in _p_securities()
                              if s.id != security.id and s.asset_class_id == security.asset_class_id
-                             and not s.is_phasing_out],
+                             and not s.is_phasing_out and not s.is_hybrid],
     )
 
 
@@ -1014,6 +1188,8 @@ def _migration_from_form(security, asset_class_id):
             raise EntryError(f'{new.ticker} is in {new.asset_class.name if new.asset_class else "another asset class"}. '
                              'Phase out into a security of the same asset class – to move money between asset '
                              'classes, change the targets instead.')
+        if new.is_hybrid:
+            raise EntryError(f'{new.ticker} covers several asset classes, so it isn\'t a like-for-like replacement.')
         if new.is_phasing_out:
             raise EntryError(f'{new.ticker} is itself being phased out – pick the security it is moving to.')
         cache[raw] = new
@@ -1109,52 +1285,27 @@ def delete_security(security_id):
     SecurityReplacement.query.filter_by(replacement_id=s.id).update({'replacement_id': None})
     RebalanceTransaction.query.filter_by(security_id=s.id, executed=False).delete()
     PendingRedemption.query.filter_by(security_id=s.id).delete()
+    PlanOverride.query.filter_by(security_id=s.id).delete()
     db.session.delete(s)
     db.session.commit()
     flash(f'Deleted {s.ticker}.', 'success')
     return redirect(url_for('securities'))
 
 
-@app.route('/securities/<int:security_id>/preference', methods=['POST'])
-@login_required
-def update_security_preference(security_id):
-    P = current_portfolio()
-    security = _get(Security, security_id)
-    mine = {a.id for a in _p_accounts()}
-    restriction_type = request.form.get('restriction_type')
-    if not restriction_type:
-        flash('Restriction type is required', 'error')
-        return redirect(url_for('securities'))
-    account_config = None
-    if restriction_type == 'restricted_to_accounts':
-        allowed = request.form.getlist('allowed_accounts[]')
-        if allowed:
-            account_config = {'allowed': [int(a) for a in allowed if int(a) in mine]}
-    elif restriction_type == 'prioritized_accounts':
-        account_config = {}
-        for level in (1, 2, 3):
-            ids = request.form.getlist(f'priority_{level}[]')
-            if ids:
-                account_config[f'priority_{level}'] = [int(i) for i in ids if int(i) in mine]
-    pref = SecurityPreference.query.filter_by(
-        security_id=security.id, portfolio_id=P.id
-    ).first()
-    if pref:
-        pref.restriction_type = restriction_type
-        pref.account_config = account_config
-        pref.notes = request.form.get('notes')
-    else:
-        db.session.add(SecurityPreference(
-            security_id=security.id,
-            user_id=current_user.id,
-            portfolio_id=P.id,
-            restriction_type=restriction_type,
-            account_config=account_config,
-            notes=request.form.get('notes'),
-        ))
-    db.session.commit()
-    flash(f'Preference for {security.ticker} updated successfully', 'success')
-    return redirect(url_for('securities'))
+def _buy_where(P) -> dict:
+    """{security_id: (text, owner)} for the Securities page: where each security can be bought
+    under its buying order – owner is the group or class whose order applies, or None."""
+    from services.groups import buying_orders
+    orders, out = buying_orders(P), {}
+    for s in _p_securities():
+        owner, order = orders.get(s.asset_class_id, (None, None))
+        if owner is None:
+            out[s.id] = ('Any account', None)
+            continue
+        types = [t for t, secs in order.items() if s in secs]
+        ranks = [f'{t} ({secs.index(s) + 1}.)' for t, secs in order.items() if s in secs]
+        out[s.id] = (', '.join(ranks) if types else 'Not on the buying order', owner)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1219,16 +1370,16 @@ def rebalance():
             'sec_ccy': sec_ccy,
         }
 
-    targets = Target.query.filter_by(portfolio_id=P.id).all()
     comparison_data = sorted([
         {
-            'asset_class_name': t.asset_class.name,
-            'current_value': allocation_by_id.get(t.asset_class_id, 0),
-            'current_pct': allocation_pct_by_id.get(t.asset_class_id, 0),
-            'target_pct': t.target_percentage,
-            'difference': allocation_pct_by_id.get(t.asset_class_id, 0) - t.target_percentage,
+            'asset_class_name': r['name'],
+            'current_value': r['value'],
+            'current_pct': r['current'],
+            'target_pct': r['target'],
+            'difference': r['current'] - r['target'],
+            'members': r['members'],
         }
-        for t in targets
+        for r in planning_rows(P, allocation_by_id, allocation_pct_by_id)
     ], key=lambda x: x['current_pct'], reverse=True)
     return render_template(
         'rebalance.html',
@@ -1241,9 +1392,20 @@ def rebalance():
         balanced_threshold=P.balanced_threshold,
         exec_ctx=exec_ctx,
         plan=_plan_summary(),
+        plan_overrides=PlanOverride.query.filter_by(portfolio_id=P.id).all(),
+        plan_groups=groups_of(P),
+        group_securities={g.id: sorted((s for s in _p_securities() if not s.is_hybrid and s.asset_class_id in
+                                        {m.asset_class_id for m in g.members}), key=lambda s: s.ticker)
+                          for g in groups_of(P)},
         pending_redemptions=PendingRedemption.query.filter_by(
             portfolio_id=P.id, status='pending').order_by(PendingRedemption.requested_on).all(),
         today=datetime.utcnow().date(),
+        spending=spending_summary(P),
+        review_items=due_items(P),
+        review_max_days=max_age_days(P),
+        # The plan the user was asking for when the price check interrupted it
+        review_args={'taxable': request.args.get('taxable') if request.args.get('taxable') in ('allow', 'never') else '',
+                     'loss_switch': '1' if request.args.get('loss_switch') == '1' else ''},
     )
 
 
@@ -1262,10 +1424,18 @@ def _plan_summary():
         return None
 
 
-def _regenerate_plan(override=None, loss_switch=False):
-    """Run the optimiser and remember the summary (and any taxable-sell / loss-switch opt-in)."""
+def _regenerate_plan(override=None, loss_switch=False, trim=False, keep_review=False):
+    """Run the optimiser and remember the summary (and any taxable-sell / loss-switch / trim
+    opt-in). keep_review: a re-plan of the same plan (after a recorded trade, an override …)
+    keeps the review step's confirmation."""
     P = current_portfolio()
-    txns, summary = generate_plan(P, taxable_override=override, loss_switch=loss_switch)
+    confirmed = bool((_plan_summary() or {}).get('review_confirmed')) if keep_review else False
+    txns, summary = generate_plan(P, taxable_override=override, loss_switch=loss_switch, trim=trim)
+    summary['review_confirmed'] = confirmed
+    old = due_items(P)
+    if old:
+        summary['notes'].insert(0, f'Planned on figures not checked in the last {max_age_days(P)} days: '
+                                   f'{describe(old)}. If they have moved, update them and plan again.')
     summary['override'] = override
     summary['loss_switch_accepted'] = bool(loss_switch)
     summary['generated_at'] = datetime.utcnow().isoformat() + 'Z'
@@ -1283,6 +1453,10 @@ def generate_rebalance():
     override = request.form.get('taxable') if request.form.get('taxable') in ('allow', 'never') else None
     # '1' comes from the "include the loss switches" button on the loss-switch offer
     loss_switch = request.form.get('loss_switch') == '1'
+    # Trim offer: '1' accepts, '0' declines; otherwise an adjustment keeps what's on screen
+    fresh = request.form.get('fresh') == '1'
+    trim = (request.form.get('trim') == '1' if request.form.get('trim') in ('0', '1')
+            else not fresh and bool((_plan_summary() or {}).get('trim_accepted')))
     # Share counts and cash use come straight from prices, so don't plan on stale ones.
     if prices_stale(current_user):
         try:
@@ -1290,8 +1464,23 @@ def generate_rebalance():
         except PriceSheetError as exc:
             db.session.rollback()
             flash(f'Prices could not be updated ({exc}) – the plan uses the last prices you have.', 'warning')
+    # Private funds etc. have no feed: ask for current figures first, unless told to go ahead.
+    P = current_portfolio()
+    if request.form.get('skip_price_check') != '1':
+        due = due_items(P)
+        if due:
+            n = len(due)
+            flash(f'Before planning, check {n} price{"s" if n != 1 else ""} that nothing updates automatically.', 'info')
+            return redirect(url_for('rebalance', taxable=override, loss_switch='1' if loss_switch else None,
+                                    _anchor='price-review'))
+    if fresh:                                    # a new plan starts without the last one's overrides
+        n = PlanOverride.query.filter_by(portfolio_id=P.id).delete()
+        db.session.commit()
+        if n:
+            flash(f'Your {n} override{"s" if n != 1 else ""} from the last plan {"were" if n != 1 else "was"} cleared.',
+                  'info')
     try:
-        txns = _regenerate_plan(override, loss_switch=loss_switch)
+        txns = _regenerate_plan(override, loss_switch=loss_switch, trim=trim)
         flash(f'Generated {len(txns)} rebalance transactions', 'success')
     except Exception as exc:
         log.exception('Error generating rebalance plan')
@@ -1299,13 +1488,155 @@ def generate_rebalance():
     return redirect(url_for('rebalance'))
 
 
+@app.route('/rebalance/review/confirm', methods=['POST'])
+@login_required
+def confirm_review():
+    P = current_portfolio()
+    summary = _plan_summary()
+    if summary is not None:
+        summary['review_confirmed'] = True
+        P.last_plan_summary = json.dumps(summary)
+        db.session.commit()
+        flash('Split confirmed – place the trades in order.', 'success')
+    return redirect(url_for('rebalance'))
+
+
+@app.route('/rebalance/override', methods=['POST'])
+@login_required
+def add_plan_override():
+    """Review step: in this account, buy this security for the group – all of the group's
+    buy there, or exactly an amount. Then re-plan."""
+    P = current_portfolio()
+    account = _get(Account, request.form.get('account_id'))
+    group = _get(AllocationGroup, request.form.get('group_id'))
+    sec = _get(Security, request.form.get('security_id'))
+    ids = {m.asset_class_id for m in group.members}
+    if sec.is_hybrid or sec.asset_class_id not in ids:
+        flash(f'{sec.ticker} isn\'t in one of {group.name}\'s asset classes.', 'error')
+        return redirect(url_for('rebalance', _anchor='review'))
+    try:
+        amount = _form_float('amount', None)
+    except ValueError as exc:
+        flash(str(exc), 'error')
+        return redirect(url_for('rebalance', _anchor='review'))
+    if amount is not None and amount <= 0:
+        amount = None
+    ov = PlanOverride.query.filter_by(account_id=account.id, group_id=group.id).first()
+    if ov is None:
+        ov = PlanOverride(portfolio_id=P.id, account_id=account.id, group_id=group.id)
+        db.session.add(ov)
+    ov.security_id, ov.amount = sec.id, amount
+    db.session.commit()
+    what = (f'{fmt_money(amount, P.base_currency, P.base_currency, 0)} of {sec.ticker}' if amount is not None
+            else f'{sec.ticker} for all of {group.name}')
+    try:
+        _replan(confirmed_stays=False)
+        flash(f'Override saved: {account.name} buys {what}. The plan was recalculated.', 'success')
+    except Exception as exc:
+        log.exception('Re-plan after override failed')
+        db.session.rollback()
+        flash(f'Override saved, but the plan could not be recalculated: {exc}', 'error')
+    return redirect(url_for('rebalance', _anchor='review'))
+
+
+@app.route('/rebalance/override/<int:override_id>/delete', methods=['POST'])
+@login_required
+def delete_plan_override(override_id):
+    ov = _get(PlanOverride, override_id)
+    db.session.delete(ov)
+    db.session.commit()
+    try:
+        _replan(confirmed_stays=False)
+        flash('Override removed. The plan was recalculated.', 'success')
+    except Exception as exc:
+        log.exception('Re-plan after removing an override failed')
+        db.session.rollback()
+        flash(f'Override removed, but the plan could not be recalculated: {exc}', 'error')
+    return redirect(url_for('rebalance', _anchor='review'))
+
+
+@app.route('/prices/review', methods=['POST'])
+@login_required
+def review_prices():
+    """Save (or confirm) typed prices and values; then plan, when that's the button used."""
+    try:
+        changed = apply_review(current_portfolio(), request.form)
+        db.session.commit()
+    except EntryError as exc:
+        db.session.rollback()
+        flash(f'Nothing was saved. {exc}', 'error')
+        return redirect(url_for('rebalance', taxable=request.form.get('taxable') or None,
+                                loss_switch=request.form.get('loss_switch') or None, _anchor='price-review'))
+    flash('Updated ' + '; '.join(changed) + '.' if changed else 'Prices confirmed – nothing changed.', 'success')
+    if request.form.get('then') == 'plan':
+        return generate_rebalance()
+    return redirect(url_for('rebalance'))
+
+
 # ---------------------------------------------------------------------------
 # Routes – Pending redemptions (illiquid holdings)
 # ---------------------------------------------------------------------------
+def _replan(confirmed_stays=True):
+    """Re-plan with the same opt-ins as the plan on screen."""
+    prev = _plan_summary() or {}
+    return _regenerate_plan(prev.get('override'), loss_switch=bool(prev.get('loss_switch_accepted')),
+                            trim=bool(prev.get('trim_accepted')), keep_review=confirmed_stays)
+
+
+@app.route('/rebalance/withdrawal', methods=['POST'])
+@login_required
+def set_withdrawal():
+    """Spending tiers: plan (or cancel) a withdrawal to fund external cash, then re-plan."""
+    P = current_portfolio()
+    if request.form.get('cancel'):
+        P.planned_withdrawal = None
+        db.session.commit()
+        _regenerate_after_change('Withdrawal cancelled.')
+        return redirect(url_for('rebalance', _anchor='withdrawal'))
+    account = _get(Account, request.form.get('account_id'))
+    try:
+        amount = _form_float('amount', None)
+    except ValueError as exc:
+        flash(str(exc), 'error')
+        return redirect(url_for('rebalance', _anchor='withdrawal'))
+    if amount is None or amount <= 0:
+        flash('Enter the amount to withdraw.', 'error')
+        return redirect(url_for('rebalance', _anchor='withdrawal'))
+    P.planned_withdrawal = json.dumps({'account_id': account.id, 'amount': round(amount, 2)})
+    db.session.commit()
+    _regenerate_after_change(f'Withdrawal of {fmt_money(amount, P.base_currency, P.base_currency, 0)} from '
+                             f'{account.name} planned.')
+    return redirect(url_for('rebalance', _anchor='withdrawal'))
+
+
+@app.route('/rebalance/withdrawal/done', methods=['POST'])
+@login_required
+def withdrawal_done():
+    """The planned withdrawal left the account: take it off its cash and re-plan."""
+    from services.spending import planned_withdrawal
+    P = current_portfolio()
+    w = planned_withdrawal(P)
+    if w is None:
+        return redirect(url_for('rebalance'))
+    account = _get(Account, w['account_id'])
+    base = P.base_currency or 'CAD'
+    amount = convert_to_base(w['amount'], base, account.currency or base, get_exchange_rates(P))
+    if account.cash_in_base(account.currency or base, get_exchange_rates(P)) < amount - 0.01:
+        flash(f'{account.name} has {fmt_money(account.cash_in_base(account.currency or base, get_exchange_rates(P)), account.currency or base, base, 0)} '
+              f'of cash, less than the withdrawal. Record the sales in that account first.', 'error')
+        return redirect(url_for('rebalance', _anchor='withdrawal'))
+    account.spend_cash(amount, account.currency or base, get_exchange_rates(P))
+    P.planned_withdrawal = None
+    db.session.add(Withdrawal(portfolio_id=P.id, account_id=account.id, amount=w['amount'], date=date.today()))
+    db.session.commit()
+    _regenerate_after_change(f'Withdrawal recorded: {account.name} cash reduced by '
+                             f'{fmt_money(amount, account.currency or base, base, 0)}.')
+    return redirect(url_for('rebalance'))
+
+
 def _regenerate_after_change(message):
     try:
-        prev = _plan_summary() or {}
-        _regenerate_plan(prev.get('override'), loss_switch=bool(prev.get('loss_switch_accepted')))
+        _replan()
         flash(message, 'success')
     except Exception as exc:
         log.exception('Plan regeneration failed: %s', exc)
@@ -1352,10 +1683,13 @@ def add_redemption():
         user_id=current_user.id, portfolio_id=account.portfolio_id, account_id=account.id, security_id=security_id, quantity=units,
         requested_on=_parse_date(request.form.get('requested_on')) or datetime.utcnow().date(),
         expected_on=_parse_date(request.form.get('expected_on')),
+        reinvest=request.form.get('withdraw') != '1',
     ))
     db.session.commit()
     _regenerate_after_change(f'Recorded redemption request: {units:g} units of {holding.security.ticker} '
-                             f'in {account.name}. Those units are now left out of the plan.')
+                             f'in {account.name}. Those units are now left out of the plan'
+                             + (', and the proceeds are planned as withdrawn.' if request.form.get('withdraw') == '1'
+                                else '; the expected proceeds are earmarked for the buys marked "waiting".'))
     return redirect(url_for('rebalance'))
 
 
@@ -1389,8 +1723,7 @@ def receive_redemption(redemption_id):
     holding.quantity -= r.quantity
     if holding.quantity <= 1e-9:
         db.session.delete(holding)
-    account.cash_balance = (account.cash_balance or 0) + convert_to_base(
-        proceeds, sec.currency, account.currency or base, fx)
+    account.add_cash(proceeds, sec.currency, fx)
     # Keep a record like any other sale (also feeds the superficial-loss check).
     db.session.add(RebalanceTransaction(
         user_id=current_user.id, portfolio_id=P.id, account_id=account.id, security_id=sec.id, action='SELL',
@@ -1402,6 +1735,21 @@ def receive_redemption(redemption_id):
     db.session.commit()
     _regenerate_after_change(f'Redemption of {sec.ticker} received: {fmt_money(proceeds, sec.currency, base)} '
                              f'added to {account.name} cash.')
+    return redirect(url_for('rebalance'))
+
+
+@app.route('/redemptions/<int:redemption_id>/reinvest', methods=['POST'])
+@login_required
+def set_redemption_reinvest(redemption_id):
+    """Switch a pending redemption between reinvesting its proceeds and withdrawing them."""
+    r = _get(PendingRedemption, redemption_id)
+    if r.status != 'pending':
+        flash('Redemption not found', 'error')
+        return redirect(url_for('rebalance'))
+    r.reinvest = request.form.get('reinvest') == '1'
+    db.session.commit()
+    _regenerate_after_change(f'{r.security.ticker} redemption: proceeds now planned as '
+                             + ('reinvested.' if r.reinvest else 'withdrawn (left out of the plan).'))
     return redirect(url_for('rebalance'))
 
 
@@ -1430,6 +1778,14 @@ def execute_rebalance_transaction(transaction_id):
         txn.security_id = _get(Security, security_id).id
     if txn.executed:
         flash('That trade has already been recorded.', 'error')
+        return redirect(url_for('rebalance'))
+    review = _plan_summary() or {}
+    if review.get('review') and not review.get('review_confirmed'):
+        flash('Confirm the split of the group buys first (Review card), then record trades.', 'error')
+        return redirect(url_for('rebalance', _anchor='review'))
+    if txn.awaiting_redemption:
+        flash('That buy is paid for by redemption proceeds that haven\'t arrived yet. Mark the redemption '
+              'received first; the plan is rebuilt with the actual amount.', 'error')
         return redirect(url_for('rebalance'))
     try:
         account = _get(Account, txn.account_id)
@@ -1507,11 +1863,11 @@ def execute_rebalance_transaction(transaction_id):
             holding.quantity -= qty
             if holding.quantity <= 1e-9:
                 db.session.delete(holding)
-            account.cash_balance = (account.cash_balance or 0) + convert_to_base(net, sec_ccy, acct_ccy, fx)
+            account.add_cash(net, sec_ccy, fx)
         else:  # BUY
             cost = gross + commission
             cost_acct = convert_to_base(cost, sec_ccy, acct_ccy, fx)
-            cash = account.cash_balance or 0
+            cash = account.cash_in_base(acct_ccy, fx)          # both currencies, in the account's own
             short = cost_acct - cash
             if short > 0.01:
                 # The broker filled it, so the app's cash figure was a little off (fill price
@@ -1538,9 +1894,13 @@ def execute_rebalance_transaction(transaction_id):
                     book_value=cost if taxable else None,
                     book_value_as_of=trade_date if taxable else None,
                 ))
-            account.cash_balance = max(0.0, cash - cost_acct) if short > 0.01 else cash - cost_acct
+            # From the security's currency first; the rest converted from the other at spot.
+            # A small gap left (see above) just leaves both at 0.
+            account.spend_cash(cost, sec_ccy, fx)
         txn.executed = True
         txn.executed_at = datetime.utcnow()
+        if txn.action == 'BUY':                  # an override's buy, once placed, is used up
+            PlanOverride.query.filter_by(account_id=txn.account_id, security_id=txn.security_id).delete()
         db.session.commit()
         deviation = ''
         if abs(qty - txn.planned_quantity) > 1e-9 or abs(price - txn.planned_price) > 1e-9:
@@ -1550,8 +1910,7 @@ def execute_rebalance_transaction(transaction_id):
 
         # Regen is best-effort — don't let it mask the successful trade
         try:
-            prev = _plan_summary() or {}
-            _regenerate_plan(prev.get('override'), loss_switch=bool(prev.get('loss_switch_accepted')))
+            _replan()
         except Exception as regen_exc:
             # The remaining trades were planned together with the one just executed and
             # may no longer make sense on their own – don't leave half a plan on screen.
@@ -1580,7 +1939,242 @@ def settings():
     P = current_portfolio()
     others = Portfolio.query.filter(Portfolio.user_id == current_user.id, Portfolio.id != P.id) \
                             .order_by(Portfolio.id).all()
-    return render_template('settings.html', user=current_user, portfolio=P, other_portfolios=others)
+    return render_template('settings.html', user=current_user, portfolio=P, other_portfolios=others,
+                           manual_price_max_days=max_age_days(P), groups=_group_summaries(P),
+                           class_orders=_class_order_summaries(P), buying_order_notice=_buying_order_notice(P),
+                           fx_rows=(P.fx_tiers + [('', '')] * FX_TIER_ROWS)[:max(FX_TIER_ROWS, len(P.fx_tiers))],
+                           spending=spending_summary(P))
+
+
+@app.route('/settings/spending', methods=['POST'])
+@login_required
+def update_spending():
+    """Spending tiers: yearly need (indexed from its as-of date), when withdrawals start,
+    how early the short-term minimums apply, and the external cash target in years."""
+    P = current_portfolio()
+    f = request.form
+
+    def num(key, label, lo, hi):
+        raw = (f.get(key) or '').strip().replace(',', '').replace('$', '').rstrip('%')
+        if not raw:
+            return None
+        try:
+            v = float(raw)
+        except ValueError:
+            raise ValueError(f'{label} must be a number.')
+        if not lo <= v <= hi:
+            raise ValueError(f'{label} must be between {lo:g} and {hi:g}.')
+        return v
+
+    def day(key, label):
+        raw = (f.get(key) or '').strip()
+        if not raw:
+            return None
+        try:
+            return datetime.strptime(raw, '%Y-%m-%d').date()
+        except ValueError:
+            raise ValueError(f'{label} must be a date.')
+
+    try:
+        need = num('spending_need', 'Yearly spending need', 0, 1e9)
+        values = dict(
+            spending_need=need or None,
+            spending_as_of=day('spending_as_of', 'As of') or (date.today() if need else None),
+            spending_index_pct=num('spending_index_pct', 'Indexing', 0, 20) or 0.0,
+            retirement_date=day('retirement_date', 'Withdrawals start'),
+            tiers_lead_years=num('tiers_lead_years', 'Years before', 0, 30) or 0.0,
+            external_cash_years=num('external_cash_years', 'External cash years', 0, 50) or None,
+            short_term_years=num('short_term_years', 'Short-term years', 0, 50) or None,
+            equity_floor_pct=num('equity_floor_pct', 'Equity floor', 0, 100)
+            if (f.get('equity_floor_pct') or '').strip() else 10.0)
+        raw = (f.get('withdrawal_account_id') or '').strip()
+        acct = Account.query.filter_by(id=int(raw), portfolio_id=P.id).first() if raw.isdigit() else None
+        values['withdrawal_account_id'] = acct.id if acct else None
+    except ValueError as exc:
+        flash(str(exc), 'error')
+        return redirect(url_for('settings', _anchor='spending'))
+    for k, v in values.items():
+        setattr(P, k, v)
+    if not need:
+        P.planned_withdrawal = None
+    db.session.commit()
+    flash('Spending tiers saved.' if need else 'Spending tiers turned off.', 'success')
+    return redirect(url_for('settings', _anchor='spending'))
+
+
+def _buying_order_notice(P):
+    try:
+        return json.loads(P.buying_order_notice) if P.buying_order_notice else None
+    except ValueError:
+        return None
+
+
+def _class_order_summaries(P):
+    """What the Settings card shows for each asset class: its own buying order, or its group's."""
+    in_group = {m.asset_class_id: g for g in groups_of(P) for m in g.members}
+    out = []
+    for ac in _p_asset_classes():
+        orders = {}
+        for pref in ac.buying_order:
+            orders.setdefault(pref.account_type, []).append(pref.security.ticker)
+        out.append({'ac': ac, 'group': in_group.get(ac.id),
+                    'orders': [(t, orders.get(t, [])) for t in class_types_to_show(P, ac)] if orders else []})
+    return out
+
+
+@app.route('/settings/buying-order/<int:class_id>', methods=['GET', 'POST'])
+@login_required
+def edit_class_order(class_id):
+    P = current_portfolio()
+    ac = _get(AssetClass, class_id)
+    if request.method == 'POST':
+        try:
+            save_class_order(P, ac, request.form)
+            db.session.commit()
+        except EntryError as exc:
+            db.session.rollback()
+            flash(f'Nothing was saved. {exc}', 'error')
+            return _class_order_form(P, _get(AssetClass, class_id), request.form), 400
+        flash(f'Buying order for {ac.name} ' + ('removed: any of its securities can be bought in any account.'
+                                                 if request.form.get('clear') == '1' else 'saved.'), 'success')
+        for w in class_order_warnings(P, ac):
+            flash(w, 'warning')
+        return redirect(url_for('settings', _anchor='buying-order'))
+    return _class_order_form(P, ac)
+
+
+def _class_order_form(P, ac, form=None):
+    saved = {}
+    for pref in ac.buying_order:
+        saved.setdefault(pref.account_type, []).append(str(pref.security_id))
+    orders = []
+    for t in class_types_to_show(P, ac):
+        chosen = form.getlist(f'order_{t}') if form else saved.get(t, [])
+        n = max(3, len([c for c in chosen if c]) + 1)
+        orders.append({'type': t, 'chosen': (chosen + [''] * n)[:n],
+                       'accounts': [a.name for a in _p_accounts() if account_type_key(a) == t]})
+    group = next((g for g in groups_of(P) for m in g.members if m.asset_class_id == ac.id), None)
+    securities = sorted(ac.securities, key=lambda s: s.ticker)
+    return render_template('edit_class_order.html', ac=ac, orders=orders, securities=securities, group=group,
+                           has_order=bool(ac.buying_order))
+
+
+@app.route('/settings/buying-order/notice/dismiss', methods=['POST'])
+@login_required
+def dismiss_buying_order_notice():
+    P = current_portfolio()
+    P.buying_order_notice = None
+    db.session.commit()
+    return redirect(url_for('settings', _anchor='buying-order'))
+
+
+def _group_summaries(P):
+    """What the Settings card shows for each group."""
+    out = []
+    for grp in groups_of(P):
+        orders = {}
+        for pref in grp.preferences:
+            orders.setdefault(pref.account_type, []).append(pref.security.ticker)
+        ids = {m.asset_class_id for m in grp.members}
+        out.append({'group': grp, 'orders': [(t, orders.get(t, [])) for t in types_to_show(P, grp)],
+                    'caps': [s for s in _p_securities()
+                             if s.portfolio_cap_pct is not None and set(s.class_weights) <= ids]})
+    return out
+
+
+@app.route('/settings/groups/new', methods=['GET', 'POST'])
+@app.route('/settings/groups/<int:group_id>', methods=['GET', 'POST'])
+@login_required
+def edit_group(group_id=None):
+    P = current_portfolio()
+    grp = _get(AllocationGroup, group_id) if group_id else None
+    if request.method == 'POST':
+        try:
+            grp, left = save_group(P, request.form, grp)
+            db.session.commit()
+        except EntryError as exc:
+            db.session.rollback()
+            flash(f'Nothing was saved. {exc}', 'error')
+            # Show what was typed again, so one mistake doesn't mean starting over
+            grp = _get(AllocationGroup, group_id) if group_id else None
+            return _group_form(P, grp, request.form), 400
+        flash(f'Group {grp.name} saved.', 'success')
+        if left:
+            flash(f'{", ".join(left)} left the group and {"have" if len(left) > 1 else "has"} no target now. '
+                  'Set one on the Targets page.', 'warning')
+        for w in group_warnings(P, grp):
+            flash(w, 'warning')
+        return redirect(url_for('settings', _anchor='groups'))
+    return _group_form(P, grp)
+
+
+def _group_form(P, grp, form=None):
+    _, pct, _ = calculate_portfolio_allocation(P, get_exchange_rates(P))
+    members = {m.asset_class_id: m for m in grp.members} if grp else {}
+    elsewhere = {m.asset_class_id: o.name for o in groups_of(P) if o is not grp for m in o.members}
+    targets = {t.asset_class_id: t.target_percentage for t in single_targets(P)}
+    num = lambda v: '' if v is None else f'{v:g}'  # noqa: E731
+    classes = []
+    for ac in _p_asset_classes():
+        m = members.get(ac.id)
+        classes.append({
+            'ac': ac, 'current': pct.get(ac.id, 0.0), 'target': targets.get(ac.id), 'elsewhere': elsewhere.get(ac.id),
+            'on': form.get(f'member_{ac.id}') == 'on' if form else m is not None,
+            'min': form.get(f'min_{ac.id}', '') if form else num(m and m.min_percentage),
+            'max': form.get(f'max_{ac.id}', '') if form else num(m and m.max_percentage)})
+    saved = {}
+    for pref in (grp.preferences if grp else []):
+        saved.setdefault(pref.account_type, []).append(str(pref.security_id))
+    orders = []
+    for t in types_to_show(P, grp):
+        chosen = form.getlist(f'order_{t}') if form else saved.get(t, [])
+        n = max(3, len([c for c in chosen if c]) + 1)
+        orders.append({'type': t, 'chosen': (chosen + [''] * n)[:n],
+                       'accounts': [a.name for a in _p_accounts() if account_type_key(a) == t]})
+    securities = [s for s in _p_securities() if not s.is_hybrid and s.asset_class is not None]
+    caps = {s.id: form.get(f'cap_{s.id}', '') if form else num(s.portfolio_cap_pct) for s in securities}
+    return render_template('edit_group.html', group=grp, classes=classes, orders=orders, securities=securities, caps=caps,
+                           name=form.get('name', '') if form else (grp.name if grp else ''),
+                           target=form.get('target', '') if form else (num(grp.target_percentage) if grp else ''))
+
+
+@app.route('/settings/groups/<int:group_id>/delete', methods=['POST'])
+@login_required
+def delete_group(group_id):
+    grp = _get(AllocationGroup, group_id)
+    name, classes = grp.name, ', '.join(m.asset_class.name for m in grp.members)
+    PlanOverride.query.filter_by(group_id=grp.id).delete()
+    db.session.delete(grp)
+    db.session.commit()
+    flash(f'Group {name} deleted. {classes} have no target now – set them here before you generate a plan.', 'warning')
+    return redirect(url_for('targets'))
+
+
+FX_TIER_ROWS = 6
+
+
+def _parse_fx_tiers(form) -> list:
+    """[[from amount, % fee], …] from the Settings rows fx_from_N / fx_pct_N. Blank rows are
+    skipped; the first must start at 0 and the amounts must go up. Raises ValueError."""
+    tiers = []
+    for n in range(1, FX_TIER_ROWS + 1):
+        raw_from = (form.get(f'fx_from_{n}') or '').strip().replace(',', '').replace('$', '')
+        raw_pct = (form.get(f'fx_pct_{n}') or '').strip().rstrip('%')
+        if not raw_from and not raw_pct:
+            continue
+        try:
+            lo, pct = float(raw_from or 0), float(raw_pct or 0)
+        except ValueError:
+            raise ValueError('Conversion fee rows need an amount and a percentage.')
+        if lo < 0 or not 0 <= pct <= 100:
+            raise ValueError('Conversion fee amounts must be 0 or more, and fees between 0% and 100%.')
+        tiers.append([lo, pct])
+    tiers.sort()
+    if tiers and tiers[0][0] != 0:
+        raise ValueError('The first conversion fee row must start at 0, so every amount has a fee.')
+    if len({lo for lo, _ in tiers}) != len(tiers):
+        raise ValueError('Two conversion fee rows start at the same amount.')
+    return tiers if any(pct for _, pct in tiers) else []
 
 
 @app.route('/settings/update', methods=['POST'])
@@ -1615,7 +2209,21 @@ def update_settings():
         except ValueError:
             flash('Loss-switch threshold must be a percentage', 'error')
             return redirect(url_for('settings'))
+    if request.form.get('fx_tiers_shown') == '1':
+        try:
+            tiers = _parse_fx_tiers(request.form)
+        except ValueError as exc:
+            flash(str(exc), 'error')
+            return redirect(url_for('settings'))
+        P.fx_fee_tiers = json.dumps(tiers) if tiers else None
     P.sl_link_portfolio_id = link
+    raw = (request.form.get('manual_price_max_days') or '').strip()
+    if raw:
+        try:
+            P.manual_price_max_days = max(0, min(int(float(raw)), 365))
+        except (ValueError, OverflowError):
+            flash('Days before checking typed prices must be a whole number', 'error')
+            return redirect(url_for('settings'))
     price_sheet_id = request.form.get('price_sheet_id', '').strip()
     if price_sheet_id and price_sheet_id != current_user.price_sheet_id:
         current_user.price_sheet_id = price_sheet_id
@@ -1696,7 +2304,10 @@ def _copy_setup(src, dst):
             portfolio_id=dst.id, ticker=sec.ticker, name=sec.name, asset_class_id=ac_map[sec.asset_class_id].id,
             currency=sec.currency, auto_update_price=sec.auto_update_price,
             is_illiquid=sec.is_illiquid, is_managed=sec.is_managed, last_price=sec.last_price,
-            migration_sl_link=sec.migration_sl_link)
+            price_updated_at=sec.price_updated_at, buy_status=sec.buy_status,
+            allocations=[SecurityAllocation(asset_class_id=ac_map[a.asset_class_id].id, percentage=a.percentage)
+                         for a in sec.allocations],
+            account_limit=sec.account_limit, portfolio_cap_pct=sec.portfolio_cap_pct, short_term=sec.short_term, migration_sl_link=sec.migration_sl_link)
         db.session.add(sec_map[sec.id])
     db.session.flush()
     # Default replacements point at the copies, never across portfolios. Per-account
@@ -1707,6 +2318,17 @@ def _copy_setup(src, dst):
     for t in src.targets:
         db.session.add(Target(user_id=dst.user_id, portfolio_id=dst.id,
                               asset_class_id=ac_map[t.asset_class_id].id, target_percentage=t.target_percentage))
+    for grp in src.allocation_groups:             # buying orders are by account type, so they carry over
+        db.session.add(AllocationGroup(
+            portfolio_id=dst.id, name=grp.name, target_percentage=grp.target_percentage,
+            members=[AllocationGroupMember(asset_class_id=ac_map[m.asset_class_id].id, min_percentage=m.min_percentage,
+                                           max_percentage=m.max_percentage) for m in grp.members],
+            preferences=[GroupAccountPreference(account_type=x.account_type, rank=x.rank,
+                                                security_id=sec_map[x.security_id].id) for x in grp.preferences]))
+    for ac in src.asset_classes:                  # a class's own buying order, likewise
+        for x in ac.buying_order:
+            db.session.add(ClassAccountPreference(asset_class_id=ac_map[ac.id].id, account_type=x.account_type,
+                                                  rank=x.rank, security_id=sec_map[x.security_id].id))
 
 
 @app.route('/portfolios/<int:portfolio_id>/switch', methods=['POST'])
@@ -1816,9 +2438,14 @@ def api_get_holdings():
             'currency': h.security.currency,  
             'value': h.market_value,
             'value_base_currency': h.market_value_in_base_currency(exchange_rates),
-            'asset_class': h.security.asset_class.name, 
+            'asset_class': h.security.asset_class.name,
+            'asset_classes': {a.asset_class.name: a.percentage for a in h.security.allocations}
+                             or {h.security.asset_class.name: 100.0},
+            'buy_status': h.security.buy_status or BUY_OPEN,
             'is_illiquid': h.security.is_illiquid,
             'is_managed': h.security.is_managed,
+            'account_limit': h.security.account_limit,
+            'broker_accounts': h.broker_account_count,
             'book_value_as_of': h.book_value_as_of.isoformat() if h.book_value_as_of else None,
         }
         for account in accounts
