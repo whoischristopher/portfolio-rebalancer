@@ -232,6 +232,9 @@ class Problem:
     groups: dict = field(default_factory=dict)        # stand-in class id -> GroupRules
     limits: list = field(default_factory=list)        # [ShareLimit]
     group_of: dict = field(default_factory=dict)      # member asset_class_id -> stand-in class id
+    # Buying orders of classes not in a group: asset_class_id -> GroupRules (no members). Only
+    # the order is enforced, as for a group; nothing else about groups applies.
+    orders: dict = field(default_factory=dict)
     prefer_loss_sales: bool = True            # stage 3: sell taxable losers rather than registered holdings
     recent_buys: set[int] = field(default_factory=set)        # sec ids bought ≤30d ago (any account)
     recent_loss_sells: set[int] = field(default_factory=set)  # sec ids sold at a loss ≤30d ago (taxable)
@@ -657,12 +660,14 @@ def _solve(p: Problem, relocate: dict | None = None) -> Result:
                 allowed = {i["sec"].replaced_in.get(a_id)}
                 if i["group"] is not None:          # the replacement may be at a limit: next choice
                     allowed |= set(p.groups[i["group"]].order.get(a_id, ()))
+                elif i["sec"].mix is None and i["sec"].asset_class_id in p.orders:
+                    allowed |= set(p.orders[i["sec"].asset_class_id].order.get(a_id, ()))
             for j in group:
                 if (j is not i and j["sec"].id not in allowed and V.ub[j["yb"]] > 0
                         and j["sec"].overlaps(i["sec"])):
                     row({i["ys"]: 1, j["yb"]: 1}, -np.inf, 1)
 
-    if p.limits or p.groups:
+    if p.limits or p.groups or p.orders:
         _group_rows(p, V, pairs, shares, total, dust, row)
     for g in p.groups:
         for pairs_here in by_account.values():
@@ -906,7 +911,7 @@ def _group_rows(p, V, pairs, shares, total, dust, row):
         return used_up[key] + [sh.f for sh in shares if sh.f is not None and i["sec"].id in sh.limit.weights
                                and instead["sec"].id not in sh.limit.weights]
 
-    for g, rules in p.groups.items():
+    for g, rules in {**p.groups, **p.orders}.items():
         # Classes under their minimum, with 0/1 "reached by this plan"
         short = []
         for name, lo, _, weights in rules.members:
@@ -1208,8 +1213,9 @@ def _buy_candidates(p: Problem, acc, sec, held) -> set:
         if (a_id, s_id) in held:
             out.add((a_id, s_id))
             continue
-        if s_id in capped or (sec[s_id].asset_class_id in p.groups and not sec[s_id].mix):
-            out.add((a_id, s_id))   # every choice on a group's list; a capped one needs a fallback next to it
+        if s_id in capped or ((sec[s_id].asset_class_id in p.groups or sec[s_id].asset_class_id in p.orders)
+                              and not sec[s_id].mix):
+            out.add((a_id, s_id))   # every choice on a buying order; a capped one needs a fallback next to it
             continue
         if sec[s_id].mix:       # a hybrid isn't a like-for-like alternative to any one class's pick
             out.add((a_id, s_id))

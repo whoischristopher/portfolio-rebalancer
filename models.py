@@ -80,6 +80,9 @@ class Portfolio(db.Model):
     # Ask to check typed prices/values older than this many days before planning. 0 = never.
     manual_price_max_days = db.Column(db.Integer, default=MANUAL_PRICE_MAX_DAYS)
     last_plan_summary = db.Column(db.Text)                        # JSON from rebalancer.generate_plan
+    # What the upgrade did with the old Securities-page restrictions (JSON list of lines),
+    # shown on the Buying order page until dismissed.
+    buying_order_notice = db.Column(db.Text)
     # Optional: also respect the superficial-loss rule against trades recorded in this
     # other portfolio (e.g. your spouse's – an affiliated person). NULL = off (default).
     sl_link_portfolio_id = db.Column(db.Integer, db.ForeignKey('portfolios.id'), nullable=True)
@@ -348,6 +351,8 @@ class AssetClass(db.Model):
     allocations = db.relationship('SecurityAllocation', back_populates='asset_class', cascade='all, delete-orphan')
     group_membership = db.relationship('AllocationGroupMember', back_populates='asset_class',
                                        cascade='all, delete-orphan')
+    buying_order = db.relationship('ClassAccountPreference', back_populates='asset_class',
+                                   cascade='all, delete-orphan', order_by='ClassAccountPreference.rank')
 
 
 # ---------- Asset class groups ---------- #
@@ -399,6 +404,26 @@ class GroupAccountPreference(db.Model):
 
     group = db.relationship('AllocationGroup', back_populates='preferences')
     security = db.relationship('Security', back_populates='group_preferences')
+
+
+class ClassAccountPreference(db.Model):
+    """The buying order of an asset class that isn't in a group, like GroupAccountPreference:
+    what accounts of a type may buy for the class, rank 1 first. A class with no rows at all
+    may be bought anywhere, any of its securities; once it has some, an account type without
+    a list doesn't buy it. While the class is in a group, the group's order is used instead."""
+    __tablename__ = 'class_account_preferences'
+    __table_args__ = (
+        db.UniqueConstraint('asset_class_id', 'account_type', 'security_id', name='uq_class_pref_security'),
+        db.UniqueConstraint('asset_class_id', 'account_type', 'rank', name='uq_class_pref_rank'))
+
+    id = db.Column(db.Integer, primary_key=True)
+    asset_class_id = db.Column(db.Integer, db.ForeignKey('asset_classes.id'), nullable=False, index=True)
+    account_type = db.Column(db.String(50), nullable=False)
+    rank = db.Column(db.Integer, nullable=False)
+    security_id = db.Column(db.Integer, db.ForeignKey('securities.id'), nullable=False)
+
+    asset_class = db.relationship('AssetClass', back_populates='buying_order')
+    security = db.relationship('Security', back_populates='class_preferences')
 
 
 # ---------- Security / SecurityPreference Models ---------- #
@@ -461,6 +486,8 @@ class Security(db.Model):
     allocations = db.relationship('SecurityAllocation', back_populates='security', cascade='all, delete-orphan',
                                   order_by='SecurityAllocation.percentage.desc()')
     group_preferences = db.relationship('GroupAccountPreference', back_populates='security',
+                                        cascade='all, delete-orphan')
+    class_preferences = db.relationship('ClassAccountPreference', back_populates='security',
                                         cascade='all, delete-orphan')
     account_replacements = db.relationship('SecurityReplacement', foreign_keys='SecurityReplacement.security_id',
                                            back_populates='security', cascade='all, delete-orphan')
@@ -547,6 +574,9 @@ class SecurityReplacement(db.Model):
 
 
 class SecurityPreference(db.Model):
+    """LEGACY: per-security account restrictions (Restricted / Prioritized). Replaced by
+    buying orders (ClassAccountPreference, GroupAccountPreference); migrations.py converts
+    any rows left on startup and deletes them. Nothing else reads this table."""
     __tablename__ = 'security_preferences'
 
     id = db.Column(db.Integer, primary_key=True)

@@ -52,7 +52,7 @@
                 </tbody>
             </table>
         </div>
-        <p class="help">A new asset class added here needs a security before the rebalancer can buy into it – add one under <em>Securities to buy</em> in step 2. Leave a target blank to remove it. Account preferences (e.g. keep US-listed ETFs in the RRSP) are set per security on the <a href="{{ url_for('securities') }}">Securities</a> page.</p>
+        <p class="help">A new asset class added here needs a security before the rebalancer can buy into it – add one under <em>Securities to buy</em> in step 2. Leave a target blank to remove it. What each account type buys for a class (e.g. US-listed ETFs only in the RRSP) is set under <a href="{{ url_for('settings', _anchor='buying-order') }}">Settings → Buying order</a>.</p>
 
         <div class="wizard-foot">
             <a href="{{ url_for('setup_holdings') }}" class="btn btn-ghost">Back to holdings</a>

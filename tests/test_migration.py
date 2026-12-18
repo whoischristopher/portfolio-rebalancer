@@ -240,7 +240,8 @@ def test_delete_replacement_ends_migration_and_copy_keeps_it_inside(mig):
 
 
 def _add_alt(app, db, ids, restrict_to=None):
-    """A second replacement candidate in Equity, optionally restricted to some accounts."""
+    """A second replacement candidate in Equity, optionally restricted to some accounts – the
+    old Securities-page setting, turned into a buying order the way an upgrade does it."""
     from models import Security, SecurityPreference
     with app.app_context():
         alt = Security(portfolio_id=ids["p"], ticker="ALT", asset_class_id=ids["eq"], currency="CAD", last_price=50.0)
@@ -250,7 +251,11 @@ def _add_alt(app, db, ids, restrict_to=None):
                                               restriction_type="restricted_to_accounts",
                                               account_config={"allowed": restrict_to}))
         db.session.commit()
-        return alt.id
+        alt_id = alt.id
+        if restrict_to:
+            from migrations import convert_security_preferences
+            convert_security_preferences()
+        return alt_id
 
 
 def test_per_account_replacements_form_and_plan(mig):
@@ -315,7 +320,7 @@ def test_restricted_replacement_pauses_that_account(mig):
     alt = _add_alt(app, db, ids, restrict_to=[ids["nr"]])          # ALT not allowed in the TFSA
     r = _edit(c, ids["old"], "OLD", "Equity", replaced_by_id=str(alt))
     page = c.get("/securities").get_data(as_text=True)
-    assert "be phased out in TFSA" in page and "allowed there (Securities" in page   # warned on save
+    assert "be phased out in TFSA" in page and "buying order for TFSA" in page   # warned on save
     c.post("/rebalance/generate")
     assert not [t for t in _plan(app, ids) if t[0] == ids["tfsa"]]   # TFSA paused, nothing forced
     assert "Phasing out OLD is paused in TFSA" in c.get("/rebalance").get_data(as_text=True)
@@ -333,17 +338,15 @@ def test_replacement_cannot_itself_be_phased_out(mig):
         assert not db.session.get(Security, alt).account_replacements
 
 
-def _pref(app, db, ids, sec_id, rtype, cfg):
-    from models import SecurityPreference
-    with app.app_context():
-        db.session.add(SecurityPreference(user_id=ids["user"], portfolio_id=ids["p"], security_id=sec_id,
-                                          restriction_type=rtype, account_config=cfg))
-        db.session.commit()
+def _order(c, class_id, **orders):
+    """Save a class's buying order: _order(c, eq, TFSA=[a, b], **{"Non-Registered": [c]})."""
+    return c.post(f"/settings/buying-order/{class_id}",
+                  data={f"order_{t}": [str(i) for i in ids] for t, ids in orders.items()})
 
 
-def test_automatic_replacement_follows_account_preferences(mig):
-    """The example: B is restricted to the registered account, C is prioritized for the
-    non-registered one → OLD is replaced by B in the TFSA and by C in Joint."""
+def test_automatic_replacement_follows_the_buying_order(mig):
+    """BBB is first for TFSA accounts, CCC for non-registered ones → OLD is replaced by BBB
+    in the TFSA and by CCC in Joint."""
     app, db, c, ids = mig
     from models import Portfolio, Security
     from rebalancer import build_problem
@@ -353,12 +356,9 @@ def test_automatic_replacement_follows_account_preferences(mig):
         cc = Security(portfolio_id=ids["p"], ticker="CCC", asset_class_id=ids["eq"], currency="CAD", last_price=25.0)
         db.session.add_all([b, cc]); db.session.commit()
         b_id, c_id = b.id, cc.id
-    _pref(app, db, ids, b_id, "restricted_to_accounts", {"allowed": [ids["tfsa"]]})
-    _pref(app, db, ids, c_id, "prioritized_accounts", {"priority_1": [ids["nr"]]})
-    # NEW (no preference) would be allowed everywhere at level 0 – but BBB names the TFSA, so it wins there;
-    # in Joint, CCC (P1) and NEW (no preference) are both level 0 and CCC names Joint.
+    _order(c, ids["eq"], TFSA=[b_id, ids["new"]], **{"Non-Registered": [c_id, ids["new"]]})
     page = c.get(f"/securities/{ids['old']}/edit").get_data(as_text=True)
-    assert "By account preferences (automatic)" in page and "BBB" in page and "CCC" in page
+    assert "By buying order (automatic)" in page and "BBB" in page and "CCC" in page
     _edit(c, ids["old"], "OLD", "Equity", replaced_by_id="auto", migration_sl_link="on")
     with app.app_context():
         o = db.session.get(Security, ids["old"])
@@ -386,10 +386,10 @@ def test_automatic_replacement_follows_account_preferences(mig):
 def test_automatic_with_nothing_allowed_pauses_and_warns(mig):
     app, db, c, ids = mig
     from models import Security
-    # NEW is the only other Equity security and it's restricted to Joint.
-    _pref(app, db, ids, ids["new"], "restricted_to_accounts", {"allowed": [ids["nr"]]})
+    # NEW is the only other Equity security and only non-registered accounts buy it.
+    _order(c, ids["eq"], **{"Non-Registered": [ids["new"]]})
     _edit(c, ids["old"], "OLD", "Equity", replaced_by_id="auto")
     page = c.get("/securities").get_data(as_text=True)
-    assert "be phased out in TFSA" in page and "no other Equity security" in page
+    assert "be phased out in TFSA" in page and "nothing else on Equity" in page
     c.post("/rebalance/generate")
     assert "Phasing out OLD is paused in TFSA" in c.get("/rebalance").get_data(as_text=True)

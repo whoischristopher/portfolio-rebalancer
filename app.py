@@ -30,8 +30,8 @@ app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 
 db.init_app(app)
 
-from models import User, Portfolio, Account, Holding, Security, SecurityPreference, BOOK_VALUE_STALE_DAYS
-from models import BUY_OPEN, BUY_STATUSES, AllocationGroup, AllocationGroupMember, GroupAccountPreference
+from models import User, Portfolio, Account, Holding, Security, BOOK_VALUE_STALE_DAYS
+from models import BUY_OPEN, BUY_STATUSES, AllocationGroup, AllocationGroupMember, ClassAccountPreference, GroupAccountPreference
 from models import SecurityAllocation
 from models import Target, AssetClass, ExchangeRate, RebalanceTransaction, PendingRedemption
 import migrations
@@ -51,8 +51,9 @@ from services.entry import (
     parse_holding_rows, registered_flag, resolve_security, save_holding_rows, find_security, suggest_currency,
     upsert_holding,
 )
-from services.groups import (account_type_key, group_warnings, grouped_class_ids, groups_of, planning_rows, save_group,
-                             single_targets, total_target, types_to_show)
+from services.groups import (account_type_key, class_order_warnings, class_types_to_show, group_warnings,
+                             grouped_class_ids, groups_of, planning_rows, save_class_order, save_group, single_targets,
+                             total_target, types_to_show)
 from services.price_review import apply_review, describe, due_items, max_age_days
 from services.fx import BocRateError, boc_rate, convert_to_base
 
@@ -883,7 +884,6 @@ def securities():
         .order_by(AssetClass.name.asc(), Security.ticker.asc())
         .all()
     )
-    prefs = SecurityPreference.query.filter_by(portfolio_id=P.id).all()
     # Phase-outs: which securities each one is moving into, across accounts.
     phase_targets = {}
     phasing = [s for s in all_securities if s.is_phasing_out]
@@ -891,21 +891,14 @@ def securities():
         from rebalancer import _buy_levels, replacement_map
         accounts = _p_accounts()
         levels = _buy_levels(P, accounts, all_securities)
-        pref_map = {p.security_id: p for p in prefs}
         for s in phasing:
-            m = replacement_map(P, s, accounts, all_securities, levels, pref_map)
+            m = replacement_map(P, s, accounts, all_securities, levels)
             phase_targets[s.id] = sorted({new.ticker for new, problem in m.values() if new and not problem})
     return render_template(
         'securities.html',
         securities=all_securities,
         phase_targets=phase_targets,
-        preferences={p.security_id: p for p in prefs},
-        accounts=_p_accounts(),
-        restriction_types=[
-            ('unrestricted', 'Unrestricted - Can be held in any account'),
-            ('restricted_to_accounts', 'Restricted - Only specific accounts allowed'),
-            ('prioritized_accounts', 'Prioritized - Prefer certain accounts over others'),
-        ],
+        buy_where=_buy_where(P),
         asset_classes=_p_asset_classes(),
     )
 
@@ -1257,46 +1250,20 @@ def delete_security(security_id):
     return redirect(url_for('securities'))
 
 
-@app.route('/securities/<int:security_id>/preference', methods=['POST'])
-@login_required
-def update_security_preference(security_id):
-    P = current_portfolio()
-    security = _get(Security, security_id)
-    mine = {a.id for a in _p_accounts()}
-    restriction_type = request.form.get('restriction_type')
-    if not restriction_type:
-        flash('Restriction type is required', 'error')
-        return redirect(url_for('securities'))
-    account_config = None
-    if restriction_type == 'restricted_to_accounts':
-        allowed = request.form.getlist('allowed_accounts[]')
-        if allowed:
-            account_config = {'allowed': [int(a) for a in allowed if int(a) in mine]}
-    elif restriction_type == 'prioritized_accounts':
-        account_config = {}
-        for level in (1, 2, 3):
-            ids = request.form.getlist(f'priority_{level}[]')
-            if ids:
-                account_config[f'priority_{level}'] = [int(i) for i in ids if int(i) in mine]
-    pref = SecurityPreference.query.filter_by(
-        security_id=security.id, portfolio_id=P.id
-    ).first()
-    if pref:
-        pref.restriction_type = restriction_type
-        pref.account_config = account_config
-        pref.notes = request.form.get('notes')
-    else:
-        db.session.add(SecurityPreference(
-            security_id=security.id,
-            user_id=current_user.id,
-            portfolio_id=P.id,
-            restriction_type=restriction_type,
-            account_config=account_config,
-            notes=request.form.get('notes'),
-        ))
-    db.session.commit()
-    flash(f'Preference for {security.ticker} updated successfully', 'success')
-    return redirect(url_for('securities'))
+def _buy_where(P) -> dict:
+    """{security_id: (text, owner)} for the Securities page: where each security can be bought
+    under its buying order – owner is the group or class whose order applies, or None."""
+    from services.groups import buying_orders
+    orders, out = buying_orders(P), {}
+    for s in _p_securities():
+        owner, order = orders.get(s.asset_class_id, (None, None))
+        if owner is None:
+            out[s.id] = ('Any account', None)
+            continue
+        types = [t for t, secs in order.items() if s in secs]
+        ranks = [f'{t} ({secs.index(s) + 1}.)' for t, secs in order.items() if s in secs]
+        out[s.id] = (', '.join(ranks) if types else 'Not on the buying order', owner)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1759,7 +1726,74 @@ def settings():
     others = Portfolio.query.filter(Portfolio.user_id == current_user.id, Portfolio.id != P.id) \
                             .order_by(Portfolio.id).all()
     return render_template('settings.html', user=current_user, portfolio=P, other_portfolios=others,
-                           manual_price_max_days=max_age_days(P), groups=_group_summaries(P))
+                           manual_price_max_days=max_age_days(P), groups=_group_summaries(P),
+                           class_orders=_class_order_summaries(P), buying_order_notice=_buying_order_notice(P))
+
+
+def _buying_order_notice(P):
+    try:
+        return json.loads(P.buying_order_notice) if P.buying_order_notice else None
+    except ValueError:
+        return None
+
+
+def _class_order_summaries(P):
+    """What the Settings card shows for each asset class: its own buying order, or its group's."""
+    in_group = {m.asset_class_id: g for g in groups_of(P) for m in g.members}
+    out = []
+    for ac in _p_asset_classes():
+        orders = {}
+        for pref in ac.buying_order:
+            orders.setdefault(pref.account_type, []).append(pref.security.ticker)
+        out.append({'ac': ac, 'group': in_group.get(ac.id),
+                    'orders': [(t, orders.get(t, [])) for t in class_types_to_show(P, ac)] if orders else []})
+    return out
+
+
+@app.route('/settings/buying-order/<int:class_id>', methods=['GET', 'POST'])
+@login_required
+def edit_class_order(class_id):
+    P = current_portfolio()
+    ac = _get(AssetClass, class_id)
+    if request.method == 'POST':
+        try:
+            save_class_order(P, ac, request.form)
+            db.session.commit()
+        except EntryError as exc:
+            db.session.rollback()
+            flash(f'Nothing was saved. {exc}', 'error')
+            return _class_order_form(P, _get(AssetClass, class_id), request.form), 400
+        flash(f'Buying order for {ac.name} ' + ('removed: any of its securities can be bought in any account.'
+                                                 if request.form.get('clear') == '1' else 'saved.'), 'success')
+        for w in class_order_warnings(P, ac):
+            flash(w, 'warning')
+        return redirect(url_for('settings', _anchor='buying-order'))
+    return _class_order_form(P, ac)
+
+
+def _class_order_form(P, ac, form=None):
+    saved = {}
+    for pref in ac.buying_order:
+        saved.setdefault(pref.account_type, []).append(str(pref.security_id))
+    orders = []
+    for t in class_types_to_show(P, ac):
+        chosen = form.getlist(f'order_{t}') if form else saved.get(t, [])
+        n = max(3, len([c for c in chosen if c]) + 1)
+        orders.append({'type': t, 'chosen': (chosen + [''] * n)[:n],
+                       'accounts': [a.name for a in _p_accounts() if account_type_key(a) == t]})
+    group = next((g for g in groups_of(P) for m in g.members if m.asset_class_id == ac.id), None)
+    securities = sorted(ac.securities, key=lambda s: s.ticker)
+    return render_template('edit_class_order.html', ac=ac, orders=orders, securities=securities, group=group,
+                           has_order=bool(ac.buying_order))
+
+
+@app.route('/settings/buying-order/notice/dismiss', methods=['POST'])
+@login_required
+def dismiss_buying_order_notice():
+    P = current_portfolio()
+    P.buying_order_notice = None
+    db.session.commit()
+    return redirect(url_for('settings', _anchor='buying-order'))
 
 
 def _group_summaries(P):
@@ -1984,6 +2018,10 @@ def _copy_setup(src, dst):
                                            max_percentage=m.max_percentage) for m in grp.members],
             preferences=[GroupAccountPreference(account_type=x.account_type, rank=x.rank,
                                                 security_id=sec_map[x.security_id].id) for x in grp.preferences]))
+    for ac in src.asset_classes:                  # a class's own buying order, likewise
+        for x in ac.buying_order:
+            db.session.add(ClassAccountPreference(asset_class_id=ac_map[ac.id].id, account_type=x.account_type,
+                                                  rank=x.rank, security_id=sec_map[x.security_id].id))
 
 
 @app.route('/portfolios/<int:portfolio_id>/switch', methods=['POST'])

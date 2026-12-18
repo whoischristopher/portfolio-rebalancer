@@ -23,11 +23,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
     buying order. Plans need targets totalling 100% when a group exists.
 - **Maximum share of the portfolio per security** (group page, or Add/Edit security): buys stop there, across all
   accounts; growing past it never causes a sale.
+- **Buying order for every asset class** (Settings → Buying order). The ordered list per account type that groups
+  have can now be set for any class: the first choice is bought until it's at a limit or can't be bought, then the
+  next, and it wins over topping up an existing position. What isn't listed for an account type isn't bought there.
+  A class without one buys any of its securities in any account, as before. Automatic phase-out replacements follow
+  it, and the Securities page shows where each security is bought.
 
-Without groups or maximums, the optimiser is given exactly the same problem as before.
+Without groups, maximums or buying orders, the optimiser is given exactly the same problem as before.
 
-> **Upgrading:** three tables and a column (`securities.portfolio_cap_pct`) are added on startup. Saving a group
-> replaces its classes' own targets; deleting it leaves them without one, to be set again on the Targets page.
+### Removed
+- **Per-security account restrictions and priorities** (Securities page, *Restricted* / *Prioritized*). Buying orders
+  replace them. On upgrade, restrictions are converted into buying orders, most-held security first, and priorities
+  are dropped; a note on the Buying order card lists what was done, including any security that was allowed in only
+  some accounts of a type (a buying order is per account type, so it's now allowed in all of them).
+
+> **Upgrading:** four tables and two columns (`securities.portfolio_cap_pct`, `portfolios.buying_order_notice`) are
+> added on startup, and Securities-page restrictions are converted into buying orders (check Settings → Buying order).
+> Saving a group replaces its classes' own targets; deleting it leaves them without one, to be set again on the
+> Targets page.
 
 ### Fixed
 - Add/Edit security no longer insists on a single asset class when a split across several is entered. The field is
