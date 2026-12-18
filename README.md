@@ -408,7 +408,8 @@ docker inspect portfolio_rebalancer --format '{{range .Mounts}}{{.Source}} -> {{
 ```
 
 ## Upgrading
-What changed in each release: [CHANGELOG.md](CHANGELOG.md).
+What changed in each release: [CHANGELOG.md](CHANGELOG.md). `main` holds the latest release, tagged `vX.Y.Z` (1.2.0
+is current); `develop` holds the work for the next one.
 
 Pull, rebuild and restart (`docker compose up -d --build` – the code is mounted into the container, but new
 library versions only arrive with a rebuild). Schema and data changes run automatically on startup (`migrations.py`, no Alembic) and are
@@ -418,6 +419,9 @@ safe to run repeatedly. **Back up `data/portfolio.db` first** – some steps can
 - Book values stored for registered accounts are cleared.
 - Unused columns are dropped (old per-user settings once copied to the first portfolio, `accounts.priority/notes`,
   `securities.is_public`). Needs SQLite 3.35+ (the Docker image has it); otherwise they're left in place, harmlessly.
+- From 1.1 to 1.2: Securities-page *Restricted* settings become buying orders and *Prioritized* is dropped (check
+  **Settings → Buying order**), pending redemptions are set to reinvest, and the first plan asks you to confirm every
+  typed price once.
 
 ## Development
 ```
