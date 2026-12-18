@@ -25,6 +25,13 @@ conversion fee or spending tiers, the optimiser is given exactly the same proble
 > Targets page.
 
 ### Added
+- **Person and tax profile** (Settings → *Person and tax*, per portfolio): birth year, province (Ontario by default,
+  changeable), employment income, workplace pension, CPP and OAS start ages, a household link to your spouse's
+  portfolio, and this year's figures the app can't see (other income, gains realised elsewhere, net capital losses
+  carried forward, RRSP and TFSA room). First step of the strategy advisor.
+- **Tax this year** tile on the Dashboard: marginal rate, capital gains realised this year (from trades recorded in the
+  app plus outside ones), the tax they add after losses carried forward, OAS clawback headroom, and RRIF timing.
+  Worked out by a new tax module (`services/tax.py`) with 2026 federal and Ontario figures.
 - **Asset class groups.** Settings, *Asset class groups*: give several classes one target (e.g. Bonds 11% = Canadian
   5–11% + US 0–4%) and let the plan decide the split from which accounts have cash. Drift inside the group never causes
   a trade.

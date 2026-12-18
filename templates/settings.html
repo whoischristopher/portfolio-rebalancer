@@ -220,6 +220,59 @@
     </div>
 </div>
 
+<div class="card" id="profile">
+    <h2>Person and tax</h2>
+    <p class="card-sub" style="margin-bottom: 1rem;">About the person who owns this portfolio, for the Dashboard's <em>Tax this year</em> tile
+        and, later, the strategy advisor. All optional. Figures are yearly, in dollars. Tax figures are estimates for your own
+        homework, not for filing.</p>
+    <form method="POST" action="{{ url_for('update_profile') }}">
+        <div class="form-row" style="display: flex; flex-wrap: wrap; gap: 1rem;">
+            <div class="form-group"><label for="birth_year">Birth year</label>
+                <input type="text" inputmode="numeric" class="pct-input" id="birth_year" name="birth_year" value="{{ portfolio.birth_year or '' }}" placeholder="e.g. 1965"></div>
+            <div class="form-group"><label for="province">Province or territory</label>
+                <select id="province" name="province">
+                    {% for code, name in provinces %}<option value="{{ code }}" {{ 'selected' if code == (portfolio.province or 'ON') }}>{{ name }}</option>{% endfor %}
+                </select>
+                {% if not tax_supported %}<small class="help" style="color: var(--danger);">Tax figures are only worked out for Ontario so far.</small>{% endif %}</div>
+            <div class="form-group"><label for="household_portfolio_id">Spouse's portfolio (household)</label>
+                <select id="household_portfolio_id" name="household_portfolio_id" {% if not other_portfolios %}disabled{% endif %}>
+                    <option value="">None</option>
+                    {% for o in other_portfolios %}<option value="{{ o.id }}" {{ 'selected' if o.id == portfolio.household_portfolio_id }}>{{ o.name }}</option>{% endfor %}
+                </select>
+                <small class="help">Linked both ways. The strategy advisor will read both as one household.</small></div>
+        </div>
+        <div class="form-row" style="display: flex; flex-wrap: wrap; gap: 1rem;">
+            <div class="form-group"><label for="employment_income">Employment income (until withdrawals start)</label>
+                <input type="text" inputmode="decimal" id="employment_income" name="employment_income" value="{{ '%g'|format(portfolio.employment_income) if portfolio.employment_income is not none else '' }}"></div>
+            <div class="form-group"><label for="pension_income">Workplace pension (from withdrawals start)</label>
+                <input type="text" inputmode="decimal" id="pension_income" name="pension_income" value="{{ '%g'|format(portfolio.pension_income) if portfolio.pension_income is not none else '' }}"></div>
+            <div class="form-group"><label for="cpp_start_age">CPP start age</label>
+                <input type="text" inputmode="numeric" class="pct-input" id="cpp_start_age" name="cpp_start_age" value="{{ portfolio.cpp_start_age or '' }}" placeholder="60–70"></div>
+            <div class="form-group"><label for="cpp_income">CPP a year at that age</label>
+                <input type="text" inputmode="decimal" id="cpp_income" name="cpp_income" value="{{ '%g'|format(portfolio.cpp_income) if portfolio.cpp_income is not none else '' }}"></div>
+            <div class="form-group"><label for="oas_start_age">OAS start age</label>
+                <input type="text" inputmode="numeric" class="pct-input" id="oas_start_age" name="oas_start_age" value="{{ portfolio.oas_start_age or '' }}" placeholder="65–70"></div>
+        </div>
+        <h3 style="margin: 0.5rem 0;">{{ this_year }} figures the app can't see</h3>
+        <div class="form-row" style="display: flex; flex-wrap: wrap; gap: 1rem;">
+            <div class="form-group"><label for="other_income">Taxable income apart from capital gains</label>
+                <input type="text" inputmode="decimal" id="other_income" name="other_income" value="{{ '%g'|format(tax_year.other_income) if tax_year and tax_year.other_income is not none else '' }}" placeholder="estimated if empty">
+                <small class="help">Employment, pensions, CPP/OAS, RRSP/RRIF withdrawals, interest, dividends. Empty: estimated from the fields above.</small></div>
+            <div class="form-group"><label for="outside_gains">Capital gains realised outside this app</label>
+                <input type="text" inputmode="decimal" id="outside_gains" name="outside_gains" value="{{ '%g'|format(tax_year.outside_gains) if tax_year and tax_year.outside_gains is not none else '' }}">
+                <small class="help">Net of losses; negative for a net loss. Gains from trades recorded here are counted already.</small></div>
+            <div class="form-group"><label for="loss_carryforward">Net capital losses carried forward</label>
+                <input type="text" inputmode="decimal" id="loss_carryforward" name="loss_carryforward" value="{{ '%g'|format(tax_year.loss_carryforward) if tax_year and tax_year.loss_carryforward is not none else '' }}">
+                <small class="help">As on your latest notice of assessment.</small></div>
+            <div class="form-group"><label for="rrsp_room">RRSP room</label>
+                <input type="text" inputmode="decimal" id="rrsp_room" name="rrsp_room" value="{{ '%g'|format(tax_year.rrsp_room) if tax_year and tax_year.rrsp_room is not none else '' }}"></div>
+            <div class="form-group"><label for="tfsa_room">TFSA room</label>
+                <input type="text" inputmode="decimal" id="tfsa_room" name="tfsa_room" value="{{ '%g'|format(tax_year.tfsa_room) if tax_year and tax_year.tfsa_room is not none else '' }}"></div>
+        </div>
+        <button type="submit" class="btn btn-primary btn-sm">Save person and tax</button>
+    </form>
+</div>
+
 <div class="card" id="spending">
     <h2>Spending tiers</h2>
     <p class="card-sub" style="margin-bottom: 1rem;">Optional, for drawing on this portfolio. <strong>T1</strong> is cash you keep outside the portfolio: the app shows the target only.

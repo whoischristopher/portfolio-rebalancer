@@ -15,6 +15,7 @@ superficial losses in check. Built for Canadian investors (CAD base currency, US
 - [Prices and exchange rates](#prices-and-exchange-rates)
 - [Asset class groups](#asset-class-groups)
 - [Spending tiers](#spending-tiers)
+- [Person and tax](#person-and-tax)
 - [How the rebalancer works](#how-the-rebalancer-works)
 - [Recording executed trades](#recording-executed-trades)
 - [Multiple portfolios](#multiple-portfolios)
@@ -36,6 +37,8 @@ superficial losses in check. Built for Canadian investors (CAD base currency, US
 - Asset class groups: one target for, say, all bonds, with the fund chosen per account type
 - A check of typed prices (private funds etc.) before each plan when they haven't been updated for a few days
 - Dashboard showing each asset class's drift from target against the balanced band
+- A person and tax profile per portfolio, with a *Tax this year* tile: marginal rate, gains realised and their tax,
+  OAS clawback headroom (Ontario tax tables)
 - Amounts shown as `$` in the portfolio's base currency and `US$` (or `C$`) for the other currency
 
 ## Getting started
@@ -258,6 +261,26 @@ security. Their asset classes don't change: ZSDB still counts toward Canadian bo
 - **Refilling T2:** a shortfall beyond the band is topped up from the rest of the group in registered accounts, or
   from equities above their band.
 - **Dashboard:** years of spending covered by T1 (its target), T2, T3, the whole portfolio, and in total.
+
+## Person and tax
+Optional (Settings → *Person and tax*), per portfolio. It's the first step toward a strategy advisor and feeds the
+Dashboard's *Tax this year* tile. Figures are estimates for your own homework, not for filing.
+- **Person:** birth year, province or territory (Ontario by default), employment income until withdrawals start
+  (Spending tiers' date), a workplace pension from then, CPP start age and amount, OAS start age.
+- **Household:** link your spouse's portfolio (both ways). The strategy advisor will read both as one household; nothing
+  else changes.
+- **This year's figures the app can't see:** taxable income apart from capital gains (left empty, it's estimated from
+  the person fields – without OAS, withdrawals or investment income), net capital gains realised outside the app, net
+  capital losses carried forward (as on your notice of assessment), RRSP and TFSA room. Stored per tax year.
+- **Tax this year (Dashboard):** marginal rate on ordinary income and on the next dollar of capital gain; net gains
+  realised this year (trades and redemptions recorded in the app, plus those outside); the extra tax they cause after
+  losses carried forward; OAS clawback headroom (or the amount repayable) once you're 60 or have an OAS start age; the
+  year RRSPs must become RRIFs, and the RRIF minimum once it applies.
+- **The arithmetic** (`services/tax.py`): 2026 federal and Ontario brackets, basic personal amounts (the federal one
+  shrinking across the 29% bracket), Ontario surtax and Health Premium, 50% capital gains inclusion, OAS recovery
+  threshold and 15% rate, RRIF minimum factors. Only the basic personal amount is claimed (no age, pension or dividend
+  credits). Other provinces can be chosen, but their tax isn't worked out yet. A year without its own tables uses the
+  latest one. Sources are listed at the top of the module.
 
 ## How the rebalancer works
 The plan comes from an optimiser (mixed-integer program, solved with HiGHS via SciPy) that weighs all possible trades

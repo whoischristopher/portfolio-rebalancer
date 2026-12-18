@@ -87,6 +87,57 @@
 </div>
 {% endif %}
 
+{% if tax %}
+<div class="card" id="tax-this-year">
+    <div class="card-head"><div><h2>Tax this year</h2>
+        <p class="card-sub">{{ tax.year }}{% if tax.age is not none %} · age {{ tax.age }}{% endif %} · {{ tax.province_name }}.
+        Estimates for your own homework{% if tax.tables_year != tax.year %}, using {{ tax.tables_year }} tax tables{% endif %}.</p></div>
+        <a href="{{ url_for('settings', _anchor='profile') }}" class="btn btn-ghost btn-sm">Settings</a></div>
+    {% if not tax.supported %}
+    <p class="small" style="padding: 0 1.5rem;">Tax figures are only worked out for Ontario so far.</p>
+    {% else %}
+    <div class="stats">
+        <div>
+            <div class="stat-label">Marginal rate</div>
+            {% if tax.marginal is not none %}
+            <div class="stat-value num">{{ '%.1f'|format(tax.marginal * 100) }}%</div>
+            <div class="stat-note">{{ '%.1f'|format(tax.marginal_on_gains * 100) }}% on the next dollar of capital gain</div>
+            {% else %}<div class="stat-value"><small>Enter income in Settings</small></div>{% endif %}
+        </div>
+        <div>
+            <div class="stat-label">Capital gains realised</div>
+            <div class="stat-value num">{{ tax.net_gains|money(none, 0) }}</div>
+            <div class="stat-note">{{ tax.app_gains|money(none, 0) }} recorded in the app{% if tax.outside_gains %}, {{ tax.outside_gains|money(none, 0) }} outside{% endif %}</div>
+        </div>
+        <div>
+            <div class="stat-label">Tax on those gains</div>
+            <div class="stat-value num">{{ (tax.gains_tax or 0)|money(none, 0) }}</div>
+            {% if tax.losses_applied %}<div class="stat-note">after {{ tax.losses_applied|money(none, 0) }} of losses carried forward</div>{% endif %}
+        </div>
+        {% if tax.show_oas and tax.oas_headroom is defined %}
+        <div>
+            <div class="stat-label">OAS clawback{% if not tax.oas_payable %} (from age {{ tax.oas_age }}){% endif %}</div>
+            {% if tax.oas_headroom >= 0 %}
+            <div class="stat-value num">{{ tax.oas_headroom|money(none, 0) }}</div>
+            <div class="stat-note">more income before it starts at {{ tax.oas_threshold|money(none, 0) }}</div>
+            {% else %}
+            <div class="stat-value num">{{ tax.oas_clawback|money(none, 0) }}</div>
+            <div class="stat-note">{{ 'repayable' if tax.oas_payable else 'would be repayable' }}: 15% of income over {{ tax.oas_threshold|money(none, 0) }}</div>
+            {% endif %}
+        </div>
+        {% endif %}
+    </div>
+    <p class="small" style="margin-top: 1rem;">
+        {% if tax.income_estimated %}Income of {{ tax.other_income|money(none, 0) }} is estimated from your profile (no OAS, withdrawals or investment income); enter this year's figure in Settings for a better estimate.{% endif %}
+        {% if tax.losses_left %}Losses still carried forward: {{ tax.losses_left|money(none, 0) }}.{% endif %}
+        {% if tax.rrsp_room is not none %}RRSP room {{ tax.rrsp_room|money(none, 0) }}.{% endif %}
+        {% if tax.tfsa_room is not none %}TFSA room {{ tax.tfsa_room|money(none, 0) }}.{% endif %}
+        {% if tax.rrif_by %}RRSPs must become RRIFs by the end of {{ tax.rrif_by }}{% if tax.rrif_factor %}; this year's RRIF minimum is {{ '%.2f'|format(tax.rrif_factor * 100) }}% of the 1 January value{% endif %}.{% endif %}
+    </p>
+    {% endif %}
+</div>
+{% endif %}
+
 {% if allocation_rows %}
 {# Drift chart: every target sits on the centre line; bars grow left (under) or right (over)
    in percentage points. The band is in points too, so it's the same width on every row –
