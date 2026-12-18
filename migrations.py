@@ -60,6 +60,7 @@ ADDED_COLUMNS = [
     ('portfolios', 'manual_price_max_days', 'INTEGER DEFAULT 3'),
     ('securities', 'portfolio_cap_pct', 'FLOAT'),
     ('portfolios', 'buying_order_notice', 'TEXT'),
+    ('portfolios', 'fx_fee_tiers', 'TEXT'),
     # Earmarked redemption proceeds
     ('pending_redemptions', 'reinvest', 'BOOLEAN DEFAULT TRUE'),
     ('rebalance_transactions', 'awaiting_redemption', 'BOOLEAN DEFAULT FALSE'),

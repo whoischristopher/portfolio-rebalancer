@@ -175,6 +175,7 @@ def build_problem(portfolio, exchange_rates, allow_taxable_sells: bool) -> tuple
         buy_levels=levels,
         threshold_pp=portfolio.balanced_threshold if portfolio.balanced_threshold is not None else 0.5,
         trade_cost=portfolio.trade_cost or 0.0,
+        fx_tiers=portfolio.fx_tiers,
         allow_taxable_sells=allow_taxable_sells,
         allow_loss_sells=portfolio.allow_loss_sells is not False,
         recent_buys=recent_buys,

@@ -83,6 +83,17 @@ class Portfolio(db.Model):
     # What the upgrade did with the old Securities-page restrictions (JSON list of lines),
     # shown on the Buying order page until dismissed.
     buying_order_notice = db.Column(db.Text)
+    # Currency conversion fee schedule, JSON [[from amount (base), % fee], …] ascending from 0.
+    # NULL/empty = conversions are free (planned at spot rate).
+    fx_fee_tiers = db.Column(db.Text)
+
+    @property
+    def fx_tiers(self) -> list:
+        import json
+        try:
+            return [tuple(t) for t in json.loads(self.fx_fee_tiers)] if self.fx_fee_tiers else []
+        except (ValueError, TypeError):
+            return []
     # Optional: also respect the superficial-loss rule against trades recorded in this
     # other portfolio (e.g. your spouse's – an affiliated person). NULL = off (default).
     sl_link_portfolio_id = db.Column(db.Integer, db.ForeignKey('portfolios.id'), nullable=True)

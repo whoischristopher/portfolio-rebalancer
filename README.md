@@ -165,6 +165,12 @@ Securities and Targets can be edited on their own pages.
   the plan, so share counts may be off.
 - **Exchange rates** (CAD/USD, spot – no FX spread) come from exchangerate-api.com and are cached for 4 hours; if the
   site is unreachable the last cached rate is used.
+- **Currency conversion fee** (Settings, optional): your brokerage's fee schedule by conversion size, e.g. under
+  $10,000 → 1.5%, $10,000+ → 1%, $25,000+ → 0.5%, $100,000+ → 0%. The rate of the tier a conversion falls in applies
+  to all of it. Each account's net conversion per currency in a plan is one conversion. The optimiser weighs the fee
+  like a trading cost: it prefers a security in the account's own currency when the two are otherwise equal, and it
+  pays the fee from the account's cash. The aim-for-target resizing adds no fees. The plan notes give the amount to
+  convert and the fee. Leave it empty to plan at the spot rate with no fee, as before.
 
 ## Asset class groups
 Optional (Settings → *Asset class groups*). A group gives several asset classes **one target** and leaves the split to
@@ -228,8 +234,8 @@ property). Holdings with no book value, and provider-managed ones, never count a
 sales and reminds you not to rebuy them – in any account, yours or your spouse's, DRIPs included – for 30 days.
 
 Always respected:
-- Each account funds its own buys; no account's cash goes negative; FX at the spot rate (you're told when an account
-  needs to convert currency before buying)
+- Each account funds its own buys; no account's cash goes negative; FX at the spot rate, plus your conversion fee if
+  you set one (you're told when an account needs to convert currency, and what it costs)
 - Taxable sells: **Never / Ask / Allow** (Settings). *Ask* plans without them and, if something is still outside its
   band, offers the alternative along with the gain it would realise. **Sell non-registered holdings at a loss
   without asking** (Settings, on by default) lets *Never* and *Ask* still sell a taxable holding that's at a loss,

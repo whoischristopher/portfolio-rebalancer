@@ -22,6 +22,27 @@
             <small style="color: var(--muted);">Commission per buy or sell. Even at $0 the rebalancer still keeps the number of trades low.</small>
         </div>
         <div class="form-group">
+            <label>Currency conversion fee</label>
+            <input type="hidden" name="fx_tiers_shown" value="1">
+            <table style="max-width: 26rem;">
+                <thead><tr><th>Conversion from ({{ portfolio.base_currency }})</th><th class="text-right">Fee %</th></tr></thead>
+                <tbody>
+                {% for lo, pct in fx_rows %}
+                <tr>
+                    <td><input type="text" inputmode="decimal" name="fx_from_{{ loop.index }}" value="{{ '%g'|format(lo) if lo != '' else '' }}"
+                               placeholder="{{ '0' if loop.first else 'e.g. 10000' }}" aria-label="Fee row {{ loop.index }}: from amount"></td>
+                    <td class="text-right"><input type="text" inputmode="decimal" class="pct-input" name="fx_pct_{{ loop.index }}"
+                               value="{{ '%g'|format(pct) if pct != '' else '' }}" placeholder="e.g. 1.5" aria-label="Fee row {{ loop.index }}: %"></td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+            <small style="color: var(--muted);">Fee charged when an account converts cash to buy, or sell, a security in another
+                currency. The rate of the row a conversion's size falls in applies to all of it, e.g. 0 → 1.5%,
+                10,000 → 1%, 25,000 → 0.5%, 100,000 → 0%. Leave empty to plan at the spot rate with no fee. The plan
+                then weighs fees like trading costs and shows them in its notes.</small>
+        </div>
+        <div class="form-group">
             <label for="taxable_sell_mode">Selling in Non-Registered Accounts</label>
             <select id="taxable_sell_mode" name="taxable_sell_mode">
                 <option value="ask" {% if (portfolio.taxable_sell_mode or 'ask') == 'ask' %}selected{% endif %}>Ask me (recommended)</option>

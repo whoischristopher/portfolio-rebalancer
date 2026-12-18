@@ -37,8 +37,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   (at least $1,000).
   - *Withdraw* (when recording the request, or switched later in *Pending Redemptions*) leaves the proceeds out, as
     before, for money that is leaving the portfolio.
+- **Currency conversion fee** (Settings): a fee schedule by conversion size (e.g. 1.5% under $10,000 down to 0% from
+  $100,000). The rate of the tier an account's net conversion falls in applies to all of it. The plan weighs it like
+  trading costs, prefers a security in the account's own currency when that's otherwise equal, pays the fee from the
+  account's cash, and shows it in the notes next to the amount to convert. Empty by default: spot rate, no fee.
 
-Without groups, maximums or buying orders, the optimiser is given exactly the same problem as before.
+Without groups, maximums, buying orders or a conversion fee, the optimiser is given exactly the same problem as before.
 
 ### Removed
 - **Per-security account restrictions and priorities** (Securities page, *Restricted* / *Prioritized*). Buying orders
@@ -46,8 +50,8 @@ Without groups, maximums or buying orders, the optimiser is given exactly the sa
   are dropped; a note on the Buying order card lists what was done, including any security that was allowed in only
   some accounts of a type (a buying order is per account type, so it's now allowed in all of them).
 
-> **Upgrading:** four tables and four columns (`securities.portfolio_cap_pct`, `portfolios.buying_order_notice`,
-> `pending_redemptions.reinvest`, `rebalance_transactions.awaiting_redemption`) are added on startup. Redemptions
+> **Upgrading:** four tables and five columns (`securities.portfolio_cap_pct`, `portfolios.buying_order_notice`,
+> `portfolios.fx_fee_tiers`, `pending_redemptions.reinvest`, `rebalance_transactions.awaiting_redemption`) are added on startup. Redemptions
 > already pending are set to reinvest, and Securities-page restrictions are converted into buying orders (check
 > Settings → Buying order). Saving a group replaces its classes' own targets; deleting it leaves them without one, to
 > be set again on the Targets page.
