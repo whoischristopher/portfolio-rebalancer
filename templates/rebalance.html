@@ -8,6 +8,7 @@
         {% include "_prices.html" %}
     </div>
     <form method="POST" action="{{ url_for('generate_rebalance') }}">
+        <input type="hidden" name="fresh" value="1">
         <button type="submit" class="btn btn-primary">Generate rebalancing plan</button>
     </form>
 </div>
@@ -166,6 +167,83 @@
             {% if plan.override %}<input type="hidden" name="taxable" value="{{ plan.override }}">{% endif %}
             <button type="submit" class="btn btn-sm btn-ghost">Plan without {{ 'them' if plan.loss_switch|length > 1 else 'it' }}</button>
         </form>
+    </div>
+    {% endif %}
+    {% if plan.trim_offer %}
+    <div style="padding: 0.75rem 1rem; background: var(--warn-soft, #fff7e6); border-left: 4px solid var(--warn, #b7791f); border-radius: 4px; margin-bottom: 1rem;" class="small">
+        {% for d in plan.trim_offer %}<strong>{{ d.name }}</strong> is at {{ '%.2f'|format(d.before) }}% (maximum {{ '%g'|format(d.max) }}%){{ ', ' if not loop.last }}{% endfor %}.
+        New money alone won't bring {{ 'them' if plan.trim_offer|length > 1 else 'it' }} back. The plan can trim the excess in registered accounts (or taxable holdings at a loss) and rebuy elsewhere in the group.
+        <form method="POST" action="{{ url_for('generate_rebalance') }}" style="display: inline; margin-left: 0.5rem;">
+            {% if plan.override %}<input type="hidden" name="taxable" value="{{ plan.override }}">{% endif %}
+            {% if plan.loss_switch %}<input type="hidden" name="loss_switch" value="1">{% endif %}
+            <input type="hidden" name="trim" value="1">
+            <button type="submit" class="btn btn-sm">Include the trim</button>
+        </form>
+    </div>
+    {% elif plan.trim_accepted %}
+    <div style="padding: 0.75rem 1rem; background: var(--surface-2, #f4f4f2); border-radius: 4px; margin-bottom: 1rem;" class="small">
+        Includes the trim of group classes past their maximum you accepted.
+        <form method="POST" action="{{ url_for('generate_rebalance') }}" style="display: inline; margin-left: 0.5rem;">
+            {% if plan.override %}<input type="hidden" name="taxable" value="{{ plan.override }}">{% endif %}
+            {% if plan.loss_switch %}<input type="hidden" name="loss_switch" value="1">{% endif %}
+            <input type="hidden" name="trim" value="0">
+            <button type="submit" class="btn btn-sm btn-ghost">Plan without it</button>
+        </form>
+    </div>
+    {% endif %}
+    {% if plan.review or plan_overrides %}
+    <div id="review" style="padding: 0.75rem 1rem; border: 1px solid var(--border, #ddd); border-radius: 4px; margin-bottom: 1rem;">
+        <h3 style="margin-top: 0;">Review the group split</h3>
+        {% if plan.review %}
+        <p class="small" style="color: var(--muted);">
+            {% if plan.review_confirmed %}Confirmed. Overriding a line re-plans and asks again.
+            {% else %}Check where each group buy lands before placing trades. Override a line to buy a different security in that account, for the whole group buy or a set amount (the rest follows the buying order).{% endif %}
+        </p>
+        <table>
+            <thead><tr><th>Account</th><th>Buy</th><th class="text-right">Amount</th><th>Why</th><th>Override</th></tr></thead>
+            <tbody>
+            {% for it in plan.review %}
+                <tr>
+                    <td>{{ it.account }}</td>
+                    <td>{{ it.ticker }} <span class="small" style="color: var(--muted);">({{ it.group }})</span></td>
+                    <td class="text-right">{{ it.amount|money(none, 0) }}</td>
+                    <td class="small">{{ it.reason }}</td>
+                    <td>
+                        <form method="POST" action="{{ url_for('add_plan_override') }}" style="display: flex; gap: 0.25rem; align-items: center;">
+                            <input type="hidden" name="account_id" value="{{ it.account_id }}">
+                            <input type="hidden" name="group_id" value="{{ it.group_id }}">
+                            <select name="security_id" aria-label="Security">
+                                {% for sid, tk in it.choices %}<option value="{{ sid }}" {{ 'selected' if sid == it.security_id }}>{{ tk }}</option>{% endfor %}
+                            </select>
+                            <input type="number" name="amount" step="any" min="0" placeholder="All" style="width: 7rem;" aria-label="Amount (blank = all of the group buy)">
+                            <button type="submit" class="btn btn-sm btn-ghost">Override</button>
+                        </form>
+                    </td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        {% endif %}
+        {% if plan_overrides %}
+        <p class="small" style="margin-bottom: 0.25rem;"><strong>Your overrides</strong> (kept until the buy is recorded or you generate a fresh plan):</p>
+        <ul class="small" style="margin-top: 0;">
+        {% for ov in plan_overrides %}
+            <li>{{ ov.account.name }}: {{ ov.amount|money(none, 0) if ov.amount is not none else 'all of the ' ~ ov.group.name ~ ' buy in' }} {{ ov.security.ticker }}
+                <form method="POST" action="{{ url_for('delete_plan_override', override_id=ov.id) }}" style="display: inline;">
+                    <button type="submit" class="btn btn-sm btn-ghost">Remove</button>
+                </form>
+            </li>
+        {% endfor %}
+        </ul>
+        {% endif %}
+        {% for w in plan.override_warnings or [] %}
+        <p class="small" style="color: var(--danger); margin: 0.25rem 0;">⚠ {{ w }}</p>
+        {% endfor %}
+        {% if plan.review and not plan.review_confirmed %}
+        <form method="POST" action="{{ url_for('confirm_review') }}">
+            <button type="submit" class="btn btn-primary btn-sm">Confirm split</button>
+        </form>
+        {% endif %}
     </div>
     {% endif %}
     {% if plan.override == 'allow' %}
@@ -395,6 +473,8 @@ function toggleRebalancingInfo() {
                 <td class="text-center">
                     {% if txn.awaiting_redemption %}
                         <span class="small" style="color: var(--warn);" title="Paid for by redemption proceeds that haven't arrived yet. Mark the redemption received to place it.">⏳ Waiting for redemption proceeds</span>
+                    {% elif plan and plan.review and not plan.review_confirmed %}
+                        <a href="#review" class="small">Confirm the group split first</a>
                     {% elif txn.requires_user_selection %}
                         <button type="submit" form="select-form-{{ txn.id }}" class="btn btn-sm btn-primary">Select & Execute</button>
                     {% else %}

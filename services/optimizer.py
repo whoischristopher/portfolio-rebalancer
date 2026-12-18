@@ -221,6 +221,12 @@ class Problem:
     # Currency conversion fee by size of the conversion: [(from amount in base, % fee), …],
     # ascending from 0. Empty = conversions are free (spot rate). See fx_fee().
     fx_tiers: list = field(default_factory=list)
+    # Review-step overrides: (account_id, security_id) -> base $ to buy there whatever the
+    # rules say. A limit it breaks is set aside for that security (the caller warns).
+    forced_buys: dict = field(default_factory=dict)
+    # Opt-in: sell a group member class past its maximum down to it, in registered accounts
+    # (or at a loss), and rebuy within the group.
+    trim_over_max: bool = False
     allow_taxable_sells: bool = True
     allow_loss_sells: bool = False            # taxable sells at a loss even when taxable sells aren't allowed
     # Accepted loss switches: (account_id, security_id) of phased-out taxable holdings at a
@@ -282,6 +288,8 @@ class Result:
     objective: float = 0.0
     # stand-in class id -> [{name, before, after, min, max}] in % of the portfolio
     group_split: dict = field(default_factory=dict)
+    # Each group buy and why: [{account_id, security_id, amount, group, reason}]
+    group_buys: list = field(default_factory=list)
 
     @property
     def max_out_of_band(self) -> float:
@@ -504,7 +512,11 @@ def _solve(p: Problem, relocate: dict | None = None) -> Result:
     for (_, s_id), (q, _) in held.items():
         value_of[s_id] = value_of.get(s_id, 0.0) + q * sec[s_id].price
     dust = 1e-4 * total                   # less room or gap than this isn't worth a trade
-    shares = [_Share(L, total, value_of, sec, dust) for L in p.limits]
+    forced_secs = {s_id for (_, s_id) in p.forced_buys}
+    shares = [_Share(L, total, value_of, sec, dust) for L in p.limits if not forced_secs & set(L.weights)]
+    trimming = ({s_id for sh in shares if sh.over and sh.limit.is_class for s_id in sh.limit.weights}
+                if p.trim_over_max else set())
+    trim_groups = {sec[s_id].asset_class_id for s_id in trimming if s_id in sec}
     if relocate is not None:              # what's sold in one account makes room in another
         for sh in shares:
             sh.full = sh.full and not any(s_id in sh.limit.weights and sec[s_id].asset_class_id in p.groups
@@ -521,7 +533,7 @@ def _solve(p: Problem, relocate: dict | None = None) -> Result:
     V = _Vars()
     pairs = []
     const_offset = 0.0
-    keys = set(held) | _buy_candidates(p, acc, sec, held)
+    keys = set(held) | _buy_candidates(p, acc, sec, held) | {k for k in p.forced_buys if k[0] in acc and k[1] in sec}
     missing_acb = set()
     switched: set = set()                 # (account, security) loss switches applied
     for (a_id, s_id) in sorted(keys):
@@ -554,25 +566,31 @@ def _solve(p: Problem, relocate: dict | None = None) -> Result:
         if s_id in full:
             can_buy = False
         if group is not None and (group in over or (group in reached and relocate is None)) \
-                and group not in switching:
+                and group not in switching and not (group in trim_groups and group not in over):
             can_buy = False
+        forced = p.forced_buys.get((a_id, s_id))
+        if forced is not None:
+            can_buy = True
         can_sell = q_held > 0 and s.sellable and (not a.taxable or p.allow_taxable_sells
                                                    or (p.allow_loss_sells and loss_ps > 0) or loss_switch)
         if is_loss and sl_applies and s_id in p.recent_buys:
             can_sell = False   # loss would be superficial
             notes.append(f"{s.ticker} in {a.name}: sale at a loss blocked – bought within the last 30 days.")
 
-        if group is not None and group not in over and not loss_switch:
+        trim = s_id in trimming and q_held > 0 and s.sellable and (not a.taxable or loss_ps > 0)
+        if group is not None and group not in over and not loss_switch and not trim:
             # Not over target: only a last-resort relocation may sell it – and never a taxable
             # loss, since what's rebought could be identical property.
             can_sell = can_sell and relocate is not None and not is_loss
+        if trim:
+            can_sell = not (is_loss and sl_applies and s_id in p.recent_buys)
         q_sell = q_held
         if relocate is not None and group is None and not loss_switch:
             q_sell = min(q_held, relocate.get((a_id, s_id), 0.0))
             can_sell = can_sell and q_sell > 1e-9
 
         max_buy = capacity[a_id] / s.price if can_buy else 0.0
-        lim = p.holding_limits.get((a_id, s_id))
+        lim = p.holding_limits.get((a_id, s_id)) if forced is None else None
         if lim is not None:
             max_buy = min(max_buy, max(lim.room, 0.0) / s.price)
             if max_buy < 1e-6:
@@ -592,10 +610,14 @@ def _solve(p: Problem, relocate: dict | None = None) -> Result:
                 extra = W.relocate * s.price
 
         i = dict(acct=a, sec=s, held=q_held, gain_ps=gain_ps, loss_ps=loss_ps,
-                 is_loss=is_loss, level=level or 0, group=group, extra=extra)
-        i["b"] = V.add(0, max_buy, cost=s.price * (W.priority * (level or 0) - W.idle_cash + W.turnover))
+                 is_loss=is_loss, level=level or 0, group=group, extra=extra, trim=trim)
+        b_lo = 0.0
+        if forced is not None:            # the override: this much, whatever else the plan does
+            b_lo = min(forced, capacity[a_id]) / s.price
+            max_buy = b_lo
+        i["b"] = V.add(b_lo, max_buy, cost=s.price * (W.priority * (level or 0) - W.idle_cash + W.turnover))
         i["s"] = V.add(0, q_sell if can_sell else 0, cost=sell_cost + extra)
-        i["yb"] = V.add(0, 1 if max_buy > 0 else 0, cost=W.ticket + p.trade_cost, integer=True)
+        i["yb"] = V.add(1 if b_lo > 0 else 0, 1 if max_buy > 0 else 0, cost=W.ticket + p.trade_cost, integer=True)
         i["ys"] = V.add(0, 1 if can_sell else 0, cost=W.ticket + p.trade_cost, integer=True)
         # z = position open after trading.  Held positions get a reward for closing
         # (cost −position on 1−z ≡ +position on z minus a constant) so the objective
@@ -714,6 +736,8 @@ def _solve(p: Problem, relocate: dict | None = None) -> Result:
             if V.ub[i["ys"]] <= 0:
                 continue
             allowed = set()
+            if i["trim"] and i["group"] is not None:     # trimming: rebuy elsewhere in the group
+                allowed |= set(p.groups[i["group"]].order.get(a_id, ()))
             if (a_id, i["sec"].id) in switched:
                 allowed = {i["sec"].replaced_in.get(a_id)}
                 if i["group"] is not None:          # the replacement may be at a limit: next choice
@@ -889,9 +913,10 @@ def _solve(p: Problem, relocate: dict | None = None) -> Result:
                 notes.append(f"{a.name}: the sales leave about {fmt_money(-amt, ccy, p.base_currency)} to convert back to "
                              f"{a.currency}.{cost}")
 
+    group_buys: list = []
     if p.groups:
         notes += _group_notes(p, acc, sec, pairs, trades, shares, total, cash_left, after, target_val, band, dust,
-                              relocate is not None)
+                              relocate is not None, group_buys)
     notes += _migration_notes(p, acc, sec, held, trades, switched)
     notes += _limit_notes(p, acc, sec, pairs, trades, after, target_val, band)
     notes += _hybrid_notes(p, sec, trades)
@@ -922,6 +947,7 @@ def _solve(p: Problem, relocate: dict | None = None) -> Result:
         taxable_sells=len(sells_tax), cash_left=cash_left, notes=_dedupe(notes),
         objective=float(res.fun) - _GAP_ANCHOR,
         group_split={g: _split(rules, total, value_of, trades) for g, rules in p.groups.items()},
+        group_buys=group_buys,
     )
 
 
@@ -964,6 +990,10 @@ def _group_rows(p, V, pairs, shares, total, dust, row):
 
     for sh in shares:
         coefs, out = net(sh.limit.weights)
+        if p.trim_over_max and sh.over and sh.limit.is_class and coefs:
+            # Trimming: every $ still past the maximum after the plan costs like drift outside the band
+            e = V.add(0, np.inf, cost=p.weights.drift_out)
+            row({**coefs, e: -1}, -np.inf, sh.cap - sh.now)
         if sh.full or not coefs:
             continue
         row(coefs, -np.inf, sh.room)
@@ -1030,7 +1060,7 @@ _NTH = ("first", "second", "third", "fourth", "fifth", "sixth")
 
 
 def _group_notes(p, acc, sec, pairs, trades, shares, total, cash_left, after, target_val, band, dust,
-                 relocating) -> list[str]:
+                 relocating, group_buys=None) -> list[str]:
     """Why each group buy went where it did, limits already passed, and cash a group couldn't use."""
     notes = []
     by_key = {(i["acct"].id, i["sec"].id): i for i in pairs}
@@ -1049,7 +1079,7 @@ def _group_notes(p, acc, sec, pairs, trades, shares, total, cash_left, after, ta
         if a_id in s.replaced_in:
             return f"{s.ticker} is being phased out"
         if (a_id, s_id) not in p.buy_levels:
-            return f"{s.ticker} can't be bought there (Securities page)"
+            return f"{s.ticker} can't be bought there (buying order, or New money setting)"
         if s_id in p.recent_loss_sells and not s.managed:
             return f"{s.ticker} was sold at a loss in the last 30 days"
         lim = p.holding_limits.get((a_id, s_id))
@@ -1065,6 +1095,14 @@ def _group_notes(p, acc, sec, pairs, trades, shares, total, cash_left, after, ta
                         if sum(i["held"] * i["sec"].price * w.get(i["sec"].id, 0) for i in pairs) < lo / 100 * total - dust}
         for t in trades:
             order = rules.order.get(t.account_id, [])
+            if t.action == "BUY" and (t.account_id, t.security_id) in p.forced_buys \
+                    and sec[t.security_id].asset_class_id == g:
+                notes.append(f"{rules.name}: buys {money(t.amount_base)} of {sec[t.security_id].ticker} in "
+                             f"{acc[t.account_id].name} – your override.")
+                if group_buys is not None:
+                    group_buys.append(dict(account_id=t.account_id, security_id=t.security_id, amount=t.amount_base,
+                                           group=rules.name, group_id=-g, reason="your override"))
+                continue
             if t.action != "BUY" or t.security_id not in order:
                 continue
             s, n = sec[t.security_id], order.index(t.security_id)
@@ -1080,6 +1118,9 @@ def _group_notes(p, acc, sec, pairs, trades, shares, total, cash_left, after, ta
                 share = next(d["after"] for d in _split(rules, total, _values(pairs), trades) if d["name"] == own[0])
                 why += f"; {own[0]} would be {share:.1f}% (maximum {own[2]:g}%)"
             notes.append(f"{rules.name}: buys {money(t.amount_base)} of {s.ticker} in {acc[t.account_id].name} – {why}.")
+            if group_buys is not None:
+                group_buys.append(dict(account_id=t.account_id, security_id=t.security_id, amount=t.amount_base,
+                                       group=rules.name, group_id=-g, reason=why))
         for d in _split(rules, total, _values(pairs), []):
             if d["before"] > d["max"] + 0.01:
                 notes.append(f"{d['name']} is {d['before']:.2f}% of the portfolio, over its {d['max']:g}% maximum. Nothing "
