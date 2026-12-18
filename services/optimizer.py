@@ -170,9 +170,10 @@ class GroupIn:
     target: float                     # % of the portfolio
     members: dict                     # asset_class_id -> (min %, max %)
     order: dict                       # account_id -> [security_id, …], first choice first
-    # Spending tiers: asset_class_id -> minimum in base currency (years × spending). The
-    # larger of it and the % minimum applies, and a shortfall beyond the band is drift.
-    floors: dict = field(default_factory=dict)
+    # Spending tiers: the short-term (T2) securities of this group and their minimum in base
+    # currency (years × spending): (frozenset of security ids, amount) or None. A shortfall
+    # beyond the band is drift; the rest of the group (T3) may be sold to fix it.
+    tier: tuple | None = None
 
 
 @dataclass
@@ -181,7 +182,7 @@ class GroupRules:
     name: str
     order: dict                       # account_id -> [security_id, …]
     members: list                     # [(name, min %, max %, {security_id: weight})]
-    floors: dict = field(default_factory=dict)    # member name -> minimum in base currency
+    tier: tuple | None = None         # (name, {security_id: 1.0}, minimum in base currency)
 
 
 @dataclass
@@ -328,9 +329,10 @@ def apply_groups(p: Problem, groups: list[GroupIn], security_caps: dict | None =
             weights = {s: e[k] for s, e in original.items() if k in e}
             members.append((name, lo, hi, weights))
             limits.append(ShareLimit(name, hi, weights, is_class=True))
-        rules[-g.id] = GroupRules(g.name, {a: list(o) for a, o in g.order.items()}, members,
-                                  {p.class_names.get(k, str(k)): v for k, v in (g.floors or {}).items()
-                                   if k in g.members and v > 0})
+        tier = None
+        if g.tier and g.tier[1] > 0 and g.tier[0]:
+            tier = ("Short-term (T2)", {s_id: 1.0 for s_id in g.tier[0]}, g.tier[1])
+        rules[-g.id] = GroupRules(g.name, {a: list(o) for a, o in g.order.items()}, members, tier)
     for s in securities:
         if s.id in caps:
             limits.append(ShareLimit(s.ticker, caps[s.id], {s.id: 1.0}))
@@ -503,8 +505,6 @@ def _solve(p: Problem, relocate: dict | None = None) -> Result:
 
     target_val = {k: total * pct / 100 for k, pct in eff.items()}
     band = p.threshold_pp / 100 * total
-    p, floor_notes = _apply_floors(p, total)
-    notes += floor_notes
     drift_before = {k: (cur_by_class[k] - target_val[k]) / total * 100 for k in p.targets}
 
     # Upper bound on what an account can buy: its cash plus what it may sell.
@@ -528,8 +528,9 @@ def _solve(p: Problem, relocate: dict | None = None) -> Result:
     # rest of its group may be sold (registered, or at a loss) to rebuy it.
     floor_short = _floor_short(p, value_of, total, band, dust)
     for g, name, weights, need, now in floor_short:
-        notes.append(f"{name} is {fmt_money(need - now, None, p.base_currency, 0)} short of its spending-tier minimum "
-                     f"({need / total * 100:.2f}%) – topped up, from {p.groups[g].name} holdings if needed.")
+        notes.append(f"{p.groups[g].name} – {name} is {fmt_money(need - now, None, p.base_currency, 0)} short of its "
+                     f"minimum ({fmt_money(need, None, p.base_currency, 0)}, years of spending) – topped up, from the "
+                     "rest of the group if new money isn't enough.")
         trimming |= {s.id for s in p.securities if s.mix is None and s.asset_class_id == g
                      and not weights.get(s.id)}
     trim_groups = {sec[s_id].asset_class_id for s_id in trimming if s_id in sec}
@@ -1042,7 +1043,8 @@ def _group_rows(p, V, pairs, shares, total, dust, row, floor_short=()):
     for g, rules in {**p.groups, **p.orders}.items():
         # Classes under their minimum, with 0/1 "reached by this plan"
         short = []
-        for name, lo, _, weights in rules.members:
+        tier = [(rules.tier[0], rules.tier[2] / total * 100, None, rules.tier[1])] if getattr(rules, "tier", None) else []
+        for name, lo, _, weights in list(rules.members) + tier:
             need = lo / 100 * total - sum(i["held"] * i["sec"].price * weights.get(i["sec"].id, 0) for i in pairs)
             if need > dust:
                 coefs, out = net(weights)
@@ -1069,39 +1071,17 @@ def _group_rows(p, V, pairs, shares, total, dust, row, floor_short=()):
                             row({i["yb"]: 1, m: -1, **{f: -1 for f in at_limit(j, i)}}, -np.inf, 0)
 
 
-def _apply_floors(p: Problem, total: float) -> tuple[Problem, list[str]]:
-    """Spending-tier minimums (in $) become each member's % minimum where larger – never
-    above its maximum."""
-    if not any(r.floors for r in p.groups.values()):
-        return p, []
-    groups, notes = {}, []
-    for g, r in p.groups.items():
-        members = []
-        for name, lo, hi, weights in r.members:
-            amt = r.floors.get(name)
-            if amt:
-                pct = amt / total * 100
-                if pct > hi + 1e-9:
-                    notes.append(f"{name}: {fmt_money(amt, None, p.base_currency, 0)} of spending is "
-                                 f"{pct:.2f}% of the portfolio, past its {hi:g}% maximum – planned to the maximum.")
-                lo = max(lo, min(pct, hi))
-            members.append((name, lo, hi, weights))
-        groups[g] = replace(r, members=members)
-    return replace(p, groups=groups), notes
-
-
 def _floor_short(p, value_of, total, band, dust) -> list:
-    """[(group, name, weights, minimum $, now $)] for spending-tier members short of their
-    minimum by more than the band."""
+    """[(group, name, weights, minimum $, now $)] for each group's short-term (T2) tier short
+    of its minimum by more than the band."""
     out = []
     for g, r in p.groups.items():
-        for name, lo, _, weights in r.members:
-            if name not in r.floors:
-                continue
-            need = lo / 100 * total
-            now = sum(value_of.get(s, 0.0) * w for s, w in weights.items())
-            if need - now > max(band, dust):
-                out.append((g, name, weights, need, now))
+        if not r.tier:
+            continue
+        name, weights, need = r.tier
+        now = sum(value_of.get(s, 0.0) * w for s, w in weights.items())
+        if need - now > max(band, dust):
+            out.append((g, name, weights, need, now))
     return out
 
 

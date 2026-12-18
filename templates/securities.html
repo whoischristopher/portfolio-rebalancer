@@ -27,7 +27,7 @@
         <tbody>
             {% for s in securities %}
             <tr>
-                <td><strong>{{ s.ticker }}</strong>{% if s.is_illiquid %} <span class="badge badge-illiquid" title="Can't be sold on demand – the rebalancer never sells it">illiquid</span>{% endif %}
+                <td><strong>{{ s.ticker }}</strong>{% if s.short_term %} <span class="badge" title="Short-term (T2 spending tier)">T2</span>{% endif %}{% if s.is_illiquid %} <span class="badge badge-illiquid" title="Can't be sold on demand – the rebalancer never sells it">illiquid</span>{% endif %}
                     {% if s.is_hybrid %}<span class="badge badge-accent" title="Covers several asset classes">hybrid</span>{% endif %}
                     {% if s.buy_status == 'existing' %}<span class="badge badge-warn" title="Only bought in accounts that already hold it">top-up only</span>
                     {% elif s.buy_status == 'closed' %}<span class="badge badge-warn" title="Never bought">closed</span>{% endif %}

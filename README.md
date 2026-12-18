@@ -219,21 +219,23 @@ All percentages are of the whole portfolio, cash included.
 
 ## Spending tiers
 Optional (Settings → *Spending tiers*), for when you draw on the portfolio. Set per portfolio, so two portfolios can
-retire at different times.
+retire at different times. The Dashboard shows a *Spending tiers* tile once a spending need is set.
 
 | Tier | What it is | What the app does |
 |---|---|---|
 | T1 – external cash | Years of spending kept outside the portfolio (bank, HISA) | Shows the target only (years × spending). It doesn't track that money. |
-| T2 – short-term | A class in a group, e.g. short-term bonds inside Bonds | Minimum in **years of spending** (group page, *Min. years of spending*) |
-| T3 – broad | The rest of the group | As before |
+| T2 – short-term | Securities you tag **Short-term (T2)** when editing them (e.g. ZSDB) | Keeps them at **T2 years** of spending |
+| T3 – broad | The rest of their group (e.g. Bonds) | As before |
 
+Setup: Settings → Spending tiers (need, dates, T1 and T2 years), then tick *Short-term (T2)* on each short-term
+security. Their asset classes don't change: ZSDB still counts toward Canadian bonds' range.
 - **Spending need:** a yearly amount as of a date, indexed by a % a year (default 2%). Every amount shown is today's.
-- **When it applies:** T2 minimums apply from *Withdrawals start* less *Build T2 this many years before*, or right
+- **When it applies:** the T2 minimum applies from *Withdrawals start* less *Build T2 this many years before*, or right
   away with no date. Until then nothing changes.
-- **T2 minimum:** the larger of the class's % minimum and its years × spending, never above its maximum. Within the
-  balanced band of it, new money goes there first, as for any minimum. Short by **more than the band**, it's treated as
+- **T2 minimum:** tagged securities must all be in one asset class group, and at least one must be on its buying order
+  (Settings and the Dashboard tile warn otherwise). Short of the minimum by **more than the band**, it's treated as
   drift outside the band: the plan tops it up, selling the rest of the group in registered accounts (or non-registered
-  holdings at a loss) to rebuy it if new money isn't enough. The plan notes say so.
+  holdings at a loss) to rebuy it if new money isn't enough. Within the band, the group's new money goes there first.
 - **Withdrawal prompt:** from *Withdrawals start*, the Rebalance page asks *Do you need to withdraw from the portfolio to
   fund external cash?* and shows the T1 target. Enter an amount and **choose the account** – which one to draw from is a
   tax decision (RRSP/RRIF withdrawals are income, LIRA withdrawals are restricted). The plan treats it as cash leaving

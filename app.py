@@ -243,7 +243,30 @@ def dashboard():
         allocation_rows=sorted(planning_rows(P, allocation, allocation_pct), key=lambda r: -r['target']),
         band=P.balanced_threshold if P.balanced_threshold is not None else 0.5,
         plan=_plan_summary(),
+        spending=_spending_with_holdings(P, exchange_rates),
     )
+
+
+def _spending_with_holdings(P, fx):
+    """The spending-tier summary plus what's held in T2 (tagged) and T3 (rest of the group)."""
+    out = spending_summary(P)
+    if out is None:
+        return None
+    from services.spending import t2_group
+    g, tagged, _ = t2_group(P)
+    out['t2_held'] = out['t3_held'] = None
+    if g is not None:
+        base = P.base_currency or 'CAD'
+        ids, t2 = {m.asset_class_id for m in g.members}, {s.id for s in tagged}
+        out['t2_held'] = out['t3_held'] = 0.0
+        for a in P.accounts:
+            for h in a.holdings:
+                s = h.security
+                if s is None or s.is_hybrid or s.asset_class_id not in ids or not s.last_price:
+                    continue
+                v = convert_to_base(h.quantity * s.last_price, s.currency or base, base, fx)
+                out['t2_held' if s.id in t2 else 't3_held'] += v
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -935,6 +958,7 @@ def add_security():
                 is_managed=request.form.get('is_managed') == 'on',
                 account_limit=_account_limit_from_form(),
                 portfolio_cap_pct=_cap_from_form(),
+                short_term=request.form.get('short_term') == 'on',
                 buy_status=_buy_status_from_form(BUY_OPEN),
             )
             db.session.add(sec)
@@ -1090,6 +1114,7 @@ def edit_security(security_id):
         security.account_limit = _account_limit_from_form()
         if 'portfolio_cap_pct' in request.form:
             security.portfolio_cap_pct = _cap_from_form()
+        security.short_term = request.form.get('short_term') == 'on'
         security.buy_status = _buy_status_from_form(security.buy_status)
         price = float(request.form.get('price') or 0)
         # The form always posts the price it showed (4 decimals): only a different one is a
@@ -1943,7 +1968,8 @@ def update_spending():
             spending_index_pct=num('spending_index_pct', 'Indexing', 0, 20) or 0.0,
             retirement_date=day('retirement_date', 'Withdrawals start'),
             tiers_lead_years=num('tiers_lead_years', 'Years before', 0, 30) or 0.0,
-            external_cash_years=num('external_cash_years', 'External cash years', 0, 50) or None)
+            external_cash_years=num('external_cash_years', 'External cash years', 0, 50) or None,
+            short_term_years=num('short_term_years', 'Short-term years', 0, 50) or None)
     except ValueError as exc:
         flash(str(exc), 'error')
         return redirect(url_for('settings', _anchor='spending'))
@@ -2075,8 +2101,7 @@ def _group_form(P, grp, form=None):
             'ac': ac, 'current': pct.get(ac.id, 0.0), 'target': targets.get(ac.id), 'elsewhere': elsewhere.get(ac.id),
             'on': form.get(f'member_{ac.id}') == 'on' if form else m is not None,
             'min': form.get(f'min_{ac.id}', '') if form else num(m and m.min_percentage),
-            'max': form.get(f'max_{ac.id}', '') if form else num(m and m.max_percentage),
-            'years': form.get(f'years_{ac.id}', '') if form else num(m and m.min_years)})
+            'max': form.get(f'max_{ac.id}', '') if form else num(m and m.max_percentage)})
     saved = {}
     for pref in (grp.preferences if grp else []):
         saved.setdefault(pref.account_type, []).append(str(pref.security_id))
@@ -2089,7 +2114,6 @@ def _group_form(P, grp, form=None):
     securities = [s for s in _p_securities() if not s.is_hybrid and s.asset_class is not None]
     caps = {s.id: form.get(f'cap_{s.id}', '') if form else num(s.portfolio_cap_pct) for s in securities}
     return render_template('edit_group.html', group=grp, classes=classes, orders=orders, securities=securities, caps=caps,
-                           spending=spending_summary(P),
                            name=form.get('name', '') if form else (grp.name if grp else ''),
                            target=form.get('target', '') if form else (num(grp.target_percentage) if grp else ''))
 
@@ -2263,7 +2287,7 @@ def _copy_setup(src, dst):
             price_updated_at=sec.price_updated_at, buy_status=sec.buy_status,
             allocations=[SecurityAllocation(asset_class_id=ac_map[a.asset_class_id].id, percentage=a.percentage)
                          for a in sec.allocations],
-            account_limit=sec.account_limit, portfolio_cap_pct=sec.portfolio_cap_pct, migration_sl_link=sec.migration_sl_link)
+            account_limit=sec.account_limit, portfolio_cap_pct=sec.portfolio_cap_pct, short_term=sec.short_term, migration_sl_link=sec.migration_sl_link)
         db.session.add(sec_map[sec.id])
     db.session.flush()
     # Default replacements point at the copies, never across portfolios. Per-account
@@ -2278,8 +2302,7 @@ def _copy_setup(src, dst):
         db.session.add(AllocationGroup(
             portfolio_id=dst.id, name=grp.name, target_percentage=grp.target_percentage,
             members=[AllocationGroupMember(asset_class_id=ac_map[m.asset_class_id].id, min_percentage=m.min_percentage,
-                                           max_percentage=m.max_percentage, min_years=m.min_years)
-                     for m in grp.members],
+                                           max_percentage=m.max_percentage) for m in grp.members],
             preferences=[GroupAccountPreference(account_type=x.account_type, rank=x.rank,
                                                 security_id=sec_map[x.security_id].id) for x in grp.preferences]))
     for ac in src.asset_classes:                  # a class's own buying order, likewise

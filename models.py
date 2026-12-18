@@ -94,6 +94,7 @@ class Portfolio(db.Model):
     retirement_date = db.Column(db.Date)              # withdrawals start; the prompt shows from here
     tiers_lead_years = db.Column(db.Float, default=0.0)   # short-term minimums apply this long before it
     external_cash_years = db.Column(db.Float)         # T1: years of spending to keep outside the portfolio
+    short_term_years = db.Column(db.Float)            # T2: years of spending in short-term-tagged securities
     # A withdrawal to fund external cash, planned until marked done: JSON {"account_id", "amount" (base)}.
     planned_withdrawal = db.Column(db.Text)
 
@@ -413,8 +414,7 @@ class AllocationGroupMember(db.Model):
     asset_class_id = db.Column(db.Integer, db.ForeignKey('asset_classes.id'), nullable=False, unique=True)
     min_percentage = db.Column(db.Float, nullable=False, default=0.0)
     max_percentage = db.Column(db.Float, nullable=False)
-    # Spending tiers: a minimum in years of (indexed) spending instead of a %, used once
-    # tiers are active; the larger of the two applies. NULL = the % minimum only.
+    # LEGACY (spending tiers v1): converted to Portfolio.short_term_years + Security.short_term on upgrade.
     min_years = db.Column(db.Float)
 
     group = db.relationship('AllocationGroup', back_populates='members')
@@ -511,6 +511,8 @@ class Security(db.Model):
     # Most of the whole portfolio this security may make up, in %. Buys stop there; growing
     # past it never causes a sale. NULL = no cap.
     portfolio_cap_pct = db.Column(db.Float, nullable=True)
+    # Spending tiers: counts toward the short-term (T2) tier of its group.
+    short_term = db.Column(db.Boolean, default=False)
     # Gradual migration: this security is being phased out in favour of replaced_by (same
     # portfolio and asset class) – the DEFAULT replacement; account_replacements override
     # it per account (a different security, or "keep it here"). Where it's being replaced

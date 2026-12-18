@@ -3,10 +3,10 @@
 - T1, external cash: years of spending to keep outside the portfolio. The app has no view of
   that money, so it only shows the target amount; when withdrawals have started, the
   Rebalance page asks whether to withdraw from the portfolio to top it up.
-- T2, short-term: an asset class in a group (e.g. Bonds) with a minimum in years of spending
-  (AllocationGroupMember.min_years). Once tiers are active, a shortfall beyond the balanced
-  band is fixed like any other drift outside it.
-- T3, broad: the rest of the group, as before.
+- T2, short-term: securities tagged Short-term (Securities page), all in one group (e.g.
+  Bonds), with a minimum of Portfolio.short_term_years of spending. Once tiers are active, a
+  shortfall beyond the balanced band is fixed like any other drift outside it.
+- T3, broad: the rest of that group, as before.
 
 Spending is entered as a yearly amount as of a date and indexed from then on.
 """
@@ -63,13 +63,57 @@ def external_cash_target(portfolio, on: date | None = None) -> float | None:
     return need * years if need and years else None
 
 
-def member_floors(portfolio, group, on: date | None = None) -> dict:
-    """{asset_class_id: minimum in base currency} for the group's members with a minimum in
-    years, while tiers are active."""
-    if not tiers_active(portfolio, on):
-        return {}
+def short_term_securities(portfolio) -> list:
+    from models import Security
+    return Security.query.filter_by(portfolio_id=portfolio.id, short_term=True).order_by(Security.ticker).all()
+
+
+def t2_group(portfolio):
+    """(group, [tagged securities], [problems]) – the group the short-term securities are in."""
+    from services.groups import groups_of
+    secs = short_term_securities(portfolio)
+    if not secs:
+        return None, [], []
+    where = {}
+    for g in groups_of(portfolio):
+        ids = {m.asset_class_id for m in g.members}
+        for s in secs:
+            if s.asset_class_id in ids and not s.is_hybrid:
+                where.setdefault(g.id, (g, []))[1].append(s)
+    problems = []
+    outside = [s.ticker for s in secs if not any(s in v[1] for v in where.values())]
+    if outside:
+        problems.append(f"{', '.join(outside)} {'are' if len(outside) > 1 else 'is'} tagged short-term but not in an "
+                        "asset class group, so not counted: put the class in a group (e.g. Bonds).")
+    if len(where) > 1:
+        problems.append("Short-term securities are in more than one group: only "
+                        f"{max(where.values(), key=lambda v: len(v[1]))[0].name} is used.")
+    if not where:
+        return None, [], problems
+    g, tagged = max(where.values(), key=lambda v: len(v[1]))
+    listed = {p.security_id for p in g.preferences}
+    if not listed & {s.id for s in tagged}:
+        problems.append(f"No short-term security is on {g.name}'s buying order, so the plan can't buy one: add one "
+                        "for at least one account type (Settings, Asset class groups).")
+    return g, tagged, problems
+
+
+def t2_minimum(portfolio, on: date | None = None) -> float | None:
     need = indexed_need(portfolio, on)
-    return {m.asset_class_id: m.min_years * need for m in group.members if m.min_years}
+    years = portfolio.short_term_years
+    return need * years if need and years else None
+
+
+def group_tier(portfolio, group, on: date | None = None):
+    """(frozenset of security ids, minimum $) for the optimizer, if this is the T2 group and
+    tiers are active."""
+    if not tiers_active(portfolio, on):
+        return None
+    amount = t2_minimum(portfolio, on)
+    g, tagged, _ = t2_group(portfolio)
+    if not amount or g is None or g.id != group.id:
+        return None
+    return frozenset(s.id for s in tagged), amount
 
 
 def planned_withdrawal(portfolio) -> dict | None:
@@ -88,12 +132,7 @@ def summary(portfolio, on: date | None = None) -> dict | None:
     need = indexed_need(portfolio, on)
     if need is None:
         return None
-    groups = []
-    for g in sorted(portfolio.allocation_groups, key=lambda g: g.name):
-        for m in g.members:
-            if m.min_years:
-                groups.append({'group': g.name, 'name': m.asset_class.name, 'years': m.min_years,
-                               'amount': m.min_years * need})
+    g, tagged, problems = t2_group(portfolio)
     return {
         'need': need,
         'as_of': portfolio.spending_as_of,
@@ -104,6 +143,10 @@ def summary(portfolio, on: date | None = None) -> dict | None:
         'withdrawals': withdrawals_started(portfolio, on),
         'external_years': portfolio.external_cash_years,
         'external_target': external_cash_target(portfolio, on),
-        'floors': groups,
+        't2_years': portfolio.short_term_years,
+        't2_minimum': t2_minimum(portfolio, on),
+        't2_group': g.name if g else None,
+        't2_tickers': [s.ticker for s in tagged],
+        'problems': problems,
         'withdrawal': planned_withdrawal(portfolio),
     }

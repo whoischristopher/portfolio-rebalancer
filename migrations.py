@@ -69,6 +69,8 @@ ADDED_COLUMNS = [
     ('portfolios', 'external_cash_years', 'FLOAT'),
     ('portfolios', 'planned_withdrawal', 'TEXT'),
     ('allocation_group_members', 'min_years', 'FLOAT'),
+    ('portfolios', 'short_term_years', 'FLOAT'),
+    ('securities', 'short_term', 'BOOLEAN DEFAULT FALSE'),
     # Earmarked redemption proceeds
     ('pending_redemptions', 'reinvest', 'BOOLEAN DEFAULT TRUE'),
     ('rebalance_transactions', 'awaiting_redemption', 'BOOLEAN DEFAULT FALSE'),
@@ -112,7 +114,25 @@ def run_all():
     clear_registered_book_values()
     backfill_trade_dates()
     convert_security_preferences()    # after the portfolio steps: it works per portfolio
+    convert_member_years()
     drop_dead_columns()               # last: earlier steps may still read these
+
+
+def convert_member_years():
+    """Spending tiers v1 set a minimum in years on a group class; v2 tags short-term securities
+    and keeps the years on the portfolio. The class's securities get the tag."""
+    from models import AllocationGroupMember, Portfolio, Security
+    rows = AllocationGroupMember.query.filter(AllocationGroupMember.min_years.isnot(None)).all()
+    for m in rows:
+        P = db.session.get(Portfolio, m.group.portfolio_id)
+        if P is not None and not P.short_term_years:
+            P.short_term_years = m.min_years
+        for s in Security.query.filter_by(portfolio_id=m.group.portfolio_id, asset_class_id=m.asset_class_id):
+            s.short_term = True
+        m.min_years = None
+    if rows:
+        db.session.commit()
+        log.info('Migrated: %d minimum(s) in years of spending to short-term tags', len(rows))
 
 
 # --------------------------------------------------------------------------- #

@@ -28,9 +28,9 @@ def test_need_is_indexed_from_its_as_of_date():
 
 
 def _setup(app, db, c, ids, retire):
-    """Bonds on target (11%) and in band, but all of it Canadian (ZAG, in the RRSP and TFSA),
-    no cash. US bonds (BIV) as the 'short-term' class with a 1-year minimum."""
-    from models import Account, Holding, Portfolio
+    """Bonds on target (11%) and in band, all in ZAG (RRSP and TFSA), no cash. BIV is tagged
+    short-term (T2) with a 1-year minimum."""
+    from models import Account, Holding, Portfolio, Security
     with app.app_context():
         for h in Holding.query.join(Account).filter(Account.portfolio_id == ids["p"]):
             if h.security_id == ids["sec"]["ZAG"]:
@@ -43,19 +43,19 @@ def _setup(app, db, c, ids, retire):
             a.cash_balance = 0
         P = db.session.get(Portfolio, ids["p"])
         P.spending_need, P.spending_as_of, P.spending_index_pct = 60_000, date.today(), 2.0
-        P.retirement_date, P.tiers_lead_years = retire, 2
+        P.retirement_date, P.tiers_lead_years, P.short_term_years = retire, 2, 1
+        db.session.get(Security, ids["sec"]["BIV"]).short_term = True
         db.session.commit()
-    save(c, ids, **{f"years_{ids['ac']['Bond-US']}": "1"})
+    save(c, ids)
 
 
 def test_short_term_minimum_is_built_once_tiers_are_active(env):
     app, db, c, ids = env
     _setup(app, db, c, ids, retire=date.today() + timedelta(days=365 * 5))
-    from models import AllocationGroupMember
-    with app.app_context():
-        assert AllocationGroupMember.query.filter_by(asset_class_id=ids["ac"]["Bond-US"]).one().min_years == 1
     c.post("/rebalance/generate", data={"fresh": "1"})
     assert plan(app, ids) == {}                     # not active yet: the group is in band, nothing to do
+    page = c.get("/dashboard").get_data(as_text=True)
+    assert "Spending tiers" in page and "of $60,000 needed" in page and "T2 minimum applies from" in page
     from models import Portfolio
     with app.app_context():
         db.session.get(Portfolio, ids["p"]).retirement_date = date.today() + timedelta(days=365)
@@ -67,12 +67,35 @@ def test_short_term_minimum_is_built_once_tiers_are_active(env):
     assert not any(k[0] == "SELL" and k[1] == "Joint" for k in got)
 
 
+def test_tagged_security_outside_a_group_is_flagged(env):
+    app, db, c, ids = env
+    from models import Portfolio, Security
+    with app.app_context():
+        P = db.session.get(Portfolio, ids["p"])
+        P.spending_need, P.short_term_years = 60_000, 2
+        db.session.get(Security, ids["sec"]["XEQT"]).short_term = True
+        db.session.commit()
+    page = c.get("/settings").get_data(as_text=True)
+    assert "XEQT is tagged short-term but not in an asset class group" in page
+
+
+def test_security_form_sets_the_tag(env):
+    app, db, c, ids = env
+    from models import Security
+    c.post(f"/securities/{ids['sec']['ZSDB']}/edit", data={"ticker": "ZSDB", "name": "ZSDB", "currency": "CAD",
+                                                           "asset_class_id": ids["ac"]["Bond-CA"], "price": "30",
+                                                           "short_term": "on"})
+    with app.app_context():
+        assert db.session.get(Security, ids["sec"]["ZSDB"]).short_term
+
+
 def test_settings_card_and_t1_target(env):
     app, db, c, ids = env
     page = c.post("/settings/spending", data={"spending_need": "80,000", "spending_index_pct": "2",
                                               "retirement_date": "2030-06-01", "tiers_lead_years": "3",
-                                              "external_cash_years": "1.5"}, follow_redirects=True).get_data(as_text=True)
+                                              "external_cash_years": "1.5", "short_term_years": "2"}, follow_redirects=True).get_data(as_text=True)
     assert "Spending tiers saved" in page and "$120,000" in page and "2027-06-0" in page
+    assert "$160,000" in page and "No security is tagged short-term yet" in page
     page = c.post("/settings/spending", data={"spending_need": "abc"}, follow_redirects=True).get_data(as_text=True)
     assert "must be a number" in page
     page = c.post("/settings/spending", data={"spending_need": ""}, follow_redirects=True).get_data(as_text=True)
@@ -119,3 +142,19 @@ def test_no_prompt_before_withdrawals_start(env):
         P.spending_need, P.retirement_date = 60_000, date.today() + timedelta(days=400)
         db.session.commit()
     assert "fund external cash" not in c.get("/rebalance").get_data(as_text=True)
+
+
+def test_upgrade_turns_a_class_minimum_in_years_into_tags(env):
+    app, db, c, ids = env
+    save(c, ids)
+    from migrations import convert_member_years
+    from models import AllocationGroupMember, Portfolio, Security
+    with app.app_context():
+        AllocationGroupMember.query.filter_by(asset_class_id=ids["ac"]["Bond-US"]).one().min_years = 3
+        db.session.commit()
+        convert_member_years()
+        convert_member_years()                       # idempotent
+        assert db.session.get(Portfolio, ids["p"]).short_term_years == 3
+        assert db.session.get(Security, ids["sec"]["BIV"]).short_term
+        assert not db.session.get(Security, ids["sec"]["ZAG"]).short_term
+        assert AllocationGroupMember.query.filter_by(asset_class_id=ids["ac"]["Bond-US"]).one().min_years is None
