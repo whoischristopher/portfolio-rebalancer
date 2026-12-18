@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-18
+
+Asset class groups and buying orders, spending tiers and retirement withdrawals, cash in two currencies with a
+conversion fee, gradual phase-outs, and a price check before every plan. Without groups, maximums, buying orders, a
+conversion fee or spending tiers, the optimiser is given exactly the same problem as in 1.1.0.
+
+> **Upgrading:** back up `data/portfolio.db` first. This release adds several tables and about two dozen columns, all on startup
+> (`migrations.py`), and converts some data:
+> - Securities-page *Restricted* settings become buying orders, most-held security first; *Prioritized* is dropped.
+>   Check **Settings → Buying order** afterwards: its note lists what was converted.
+> - Redemptions already pending are set to reinvest their proceeds.
+> - The age of prices typed before this version isn't known, so the first plan asks you to check all of them once.
+> - With `FLASK_ENV=production` the app now refuses to start without its database file. Nothing to do for an existing
+>   install; a **new** install must start once with `ALLOW_NEW_DATABASE=1` (see README, Installation).
+>
+> Saving a group replaces its classes' own targets; deleting it leaves them without one, to be set again on the
+> Targets page.
+
 ### Added
 - **Asset class groups.** Settings, *Asset class groups*: give several classes one target (e.g. Bonds 11% = Canadian
   5–11% + US 0–4%) and let the plan decide the split from which accounts have cash. Drift inside the group never causes
@@ -28,7 +46,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   next, and it wins over topping up an existing position. What isn't listed for an account type isn't bought there.
   A class without one buys any of its securities in any account, as before. Automatic phase-out replacements follow
   it, and the Securities page shows where each security is bought.
-
 - **Earmarked redemption proceeds.** While a redemption of an illiquid holding is pending, its expected proceeds
   (units × today's price) count as cash in the account they'll be paid into. The plan spends them there instead of
   making up the gap with trades elsewhere, and the buys they pay for are listed last, marked *Waiting for redemption
@@ -66,29 +83,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   (USD for a CAD account). With a conversion fee set, the plan spends a currency's cash on buys in it first and only
   converts – and charges the fee on – the shortfall; sale proceeds can stay in their currency. Recording a trade moves
   cash in the security's currency. Existing balances stay in the account's own currency.
-
-Without groups, maximums, buying orders, a conversion fee or spending tiers, the optimiser is given exactly the same problem as before.
-
-### Removed
-- **Per-security account restrictions and priorities** (Securities page, *Restricted* / *Prioritized*). Buying orders
-  replace them. On upgrade, restrictions are converted into buying orders, most-held security first, and priorities
-  are dropped; a note on the Buying order card lists what was done, including any security that was allowed in only
-  some accounts of a type (a buying order is per account type, so it's now allowed in all of them).
-
-> **Upgrading:** six tables and eighteen columns (`securities.portfolio_cap_pct`, `portfolios.buying_order_notice`,
-> `portfolios.fx_fee_tiers`, `pending_redemptions.reinvest`, `rebalance_transactions.awaiting_redemption`,
-> `allocation_group_members.min_years`, `securities.short_term`, `accounts.cash_alt`, and ten spending-tier columns on `portfolios`) are
-> added on startup. A minimum in years set on a group class during testing becomes T2 years plus a Short-term tag on
-> that class's securities. Redemptions
-> already pending are set to reinvest, and Securities-page restrictions are converted into buying orders (check
-> Settings → Buying order). Saving a group replaces its classes' own targets; deleting it leaves them without one, to
-> be set again on the Targets page.
-
-### Fixed
-- Add/Edit security no longer insists on a single asset class when a split across several is entered. The field is
-  switched off while there's a split, and still required for a normal security.
-
-### Added
 - **Price check before rebalancing.** Generating a plan now stops when something you hold has a price nothing has
   updated for more than 3 days (Settings, *Check typed prices older than*; 0 = off) and lists it for you to update or
   confirm: private funds, direct indexing, and sheet-priced securities the sheet has stopped pricing. Securities held
@@ -103,11 +97,6 @@ Without groups, maximums, buying orders, a conversion fee or spending tiers, the
 - **Products closed to new positions.** Add/Edit security, *New money*: *Top up existing positions only* (never
   bought in an account that doesn't already hold it) or *Closed*. Plan notes no longer suggest opening another broker
   account for such a product, and explain why a class stays below target.
-
-> **Upgrading:** new columns and a `security_allocations` table are added on startup. The age of prices typed before
-> this version isn't known, so the first plan asks you to check all of them once.
-
-### Added
 - **Maximum allocation per broker account.** For products the broker holds as accounts of their own with a cap on
   each (e.g. private equity $220,000, private credit $440,000, by market value): Add/Edit security has *Maximum per
   broker account*, and Edit holding has *Broker accounts holding it* (e.g. 2 when a second TFSA PE account was opened
@@ -117,39 +106,17 @@ Without groups, maximums, buying orders, a conversion fee or spending tiers, the
   classes left below target because every account is at its limit (open another broker account and raise the
   count). Holdings shows the room left or an *at limit* badge; the limit is copied with a portfolio and included
   in the holdings export. New columns `securities.account_limit` and `holdings.broker_accounts` are added on
-  startup.
-> **Upgrading:** nothing to do for an existing install. A **new** install must start once with
-> `ALLOW_NEW_DATABASE=1` (see README, Installation).
-
-### Added
 - **Production refuses to start without its database file.** With `FLASK_ENV=production`, a missing
   `portfolio.db` now stops the app with a message naming the path, what's in the data folder and how to check the
   container's mounts – instead of creating an empty database, which made a mis-mounted data volume (e.g. a Portainer
   stack resolving `./data` against its own folder) look like a new account with all data gone.
   `ALLOW_NEW_DATABASE=1` creates the database on a first install. Development and tests are unaffected.
-
-### Documentation
-- README: first-start step with `ALLOW_NEW_DATABASE`, the missing-database check, and **Running as a Portainer stack**
-  (absolute volume paths, no source mount, an image built from the clone under its own tag rather than `build:` –
-  which builds Portainer's possibly stale copy – and environment variables in the stack).
-
-### Changed
-- **Phase-outs happen only as a by-product of rebalancing.** *Switch registered accounts now* is removed (its column
-  is dropped on startup): the old security is never bought and is sold first when its class needs trimming, but never
-  sold just to switch.
-- **No swaps inside an account.** A plan no longer sells one security and buys a different one of the same asset
-  class in the same account – previously the position-count saving could close e.g. XLB in a TFSA and buy ZAG with
-  nothing to rebalance. Merging the same security across accounts still happens.
-
-### Added
 - **Loss switch for phase-outs (opt-in).** When a non-registered holding of a phased-out security is down at least
   the threshold (Settings, *Phase-out: offer a loss switch from*, default 20% of book value), the Rebalance page
   offers to sell it now – realising the loss – and buy that account's replacement, with the loss and the extra
   trades. Accepting re-plans with the switch and keeps it through trade execution; *Plan without it* drops it. Only
   offered when the pair isn't treated as identical property, and never for holdings bought in the last 30 days,
   without a book value, or provider-managed. New column added on startup.
-
-### Added
 - **Prefer selling at a loss in non-registered accounts.** When something has to be sold, the plan now prefers a
   non-registered holding at a loss over a registered one (a loss in an RRSP/TFSA has no tax value). A third optimiser
   pass keeps the plan's shape – same number of trades, no more realised gain, each asset class ending in the same
@@ -159,17 +126,15 @@ Without groups, maximums, buying orders, a conversion fee or spending tiers, the
 - **Setting: "Sell non-registered holdings at a loss without asking"** (on by default) lets *Never* and *Ask* modes
   sell a taxable holding that's at a loss, since it realises no gain. Turn it off to keep those modes out of
   non-registered accounts entirely. New column added on startup.
-
-### Added
-- **Phase-out by account preferences.** On Edit security, *Replace with → By account preferences (automatic)*
-  replaces the old security, in each account, with the security of its asset class that the account preferences
-  favour there (e.g. Canadian bonds: B restricted to the RRSP, C prioritized for the non-registered account → B in
-  the RRSP, C in the non-registered account). The page previews the pick per account; the Securities badge lists
-  them. *Exceptions for some accounts* can still set a specific replacement or *Keep* the old security in an account.
-  The plan uses each account's replacement for new money and for *switch registered accounts now*, and pauses an
-  account – with a note, and a warning when saving – when its replacement has no price or is restricted there, or
-  automatic finds nothing allowed. The superficial-loss link covers the old security and every replacement in use.
-  Existing phase-outs carry on unchanged; a `security_replacements` table and a column are added on startup.
+- **Phase out a security (gradual migration).** On Edit security, pick a replacement in the same asset class, or
+  *By buying order (automatic)* to use, in each account, the security that account type's buying order favours. The
+  page previews the pick per account, and *Exceptions for some accounts* can set a specific replacement or *Keep* the
+  old security in an account. The old security is never bought; when something in its class has to be sold it goes
+  first, unless selling it would realise more gain than the alternative, and it's never sold just to switch (see
+  Changed). *Treat as identical for the superficial-loss rule* (on by default) makes recent trades of either count
+  for both, and a loss sale of one is never paired with a purchase of the other. An account is paused, with a note,
+  when its replacement has no price or can't be bought there. Plans note what was moved and what's left; the
+  Securities page shows a "phasing out → X" badge.
 - **Quick start, step 2: "Securities to buy".** Add a security you don't hold yet – e.g. the fund for a new asset
   class – without creating a holding, so the rebalancer has something to buy. Lists the portfolio's unheld
   securities. Blank fields are copied from the same ticker in your other portfolios, then from the price sheet.
@@ -177,13 +142,29 @@ Without groups, maximums, buying orders, a conversion fee or spending tiers, the
 - **Security names from the price sheet.** An optional column C (`=IFERROR(GOOGLEFINANCE(A2,"name"),"")`) fills in
   names that are blank on each price read and pre-fills the name of a new ticker already in the sheet. Typed names are
   never overwritten. The sheet is still read-only; **Copy rows for the sheet** now includes the column C formula.
-- **Phase out a security (gradual migration).** On Edit security, pick a replacement in the same asset class. The
-  old security is never bought; when something in its class has to be sold it goes first, unless selling it would
-  realise more gain than the alternative (tax stays the priority, so taxable holdings aren't sold just to switch).
-  Options: **switch registered accounts now** (sell it outright where there's no tax) and **treat as identical for
-  the superficial-loss rule** (on by default – recent trades of either count for both, and a loss sale of one is never
-  paired with a purchase of the other). Plans note what was moved and what's left; the Securities page shows a
-  "phasing out → X" badge. New columns are added on startup.
+
+### Changed
+- **Phase-outs happen only as a by-product of rebalancing.** The old security is never bought and is sold first when
+  its class needs trimming, but never sold just to switch (the opt-in loss switch aside).
+- **No swaps inside an account.** A plan no longer sells one security and buys a different one of the same asset
+  class in the same account – previously the position-count saving could close e.g. XLB in a TFSA and buy ZAG with
+  nothing to rebalance. Merging the same security across accounts still happens.
+
+### Removed
+- **Per-security account restrictions and priorities** (Securities page, *Restricted* / *Prioritized*). Buying orders
+  replace them. On upgrade, restrictions are converted into buying orders, most-held security first, and priorities
+  are dropped; a note on the Buying order card lists what was done, including any security that was allowed in only
+  some accounts of a type (a buying order is per account type, so it's now allowed in all of them).
+- **Phase-out: *Switch registered accounts now*.** Its column is dropped on startup; see Changed.
+
+### Fixed
+- Add/Edit security no longer insists on a single asset class when a split across several is entered. The field is
+  switched off while there's a split, and still required for a normal security.
+
+### Documentation
+- README: first-start step with `ALLOW_NEW_DATABASE`, the missing-database check, and **Running as a Portainer stack**
+  (absolute volume paths, no source mount, an image built from the clone under its own tag rather than `build:` –
+  which builds Portainer's possibly stale copy – and environment variables in the stack).
 
 ## [1.1.0] - 2026-11-02
 
@@ -302,7 +283,8 @@ November 2025 beta.
 Initial public pre-release (tag `v1-develop`): heuristic rebalancer, Google sign-in, accounts, holdings and
 target allocation.
 
-[Unreleased]: https://github.com/whoischristopher/portfolio-rebalancer/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/whoischristopher/portfolio-rebalancer/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/whoischristopher/portfolio-rebalancer/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/whoischristopher/portfolio-rebalancer/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/whoischristopher/portfolio-rebalancer/compare/v1-develop...v1.0.0
 [Beta]: https://github.com/whoischristopher/portfolio-rebalancer/releases/tag/v1-develop
