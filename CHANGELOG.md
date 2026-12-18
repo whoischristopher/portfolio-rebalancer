@@ -48,8 +48,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   *Generate*.
 - **Trim offer.** A group class past its maximum is offered a trim (sold down in registered accounts, or at a loss in
   non-registered ones, and rebought in the group). Off unless accepted.
+- **Spending tiers** (Settings, per portfolio). A yearly spending need, indexed from its as-of date; the date
+  withdrawals start, and how many years before it the short-term tier is built.
+  - *T1 external cash*: a target in years of spending, shown only (the app has no view of that money).
+  - *T2 short-term*: a group class with a minimum in years of spending (group page). Once active, a shortfall beyond the
+    balanced band is drift: it's topped up, from the rest of the group in registered accounts if new money isn't enough.
+  - *Withdrawal prompt*: from the withdrawals start date, the Rebalance page asks whether to withdraw from the portfolio
+    to fund external cash. You choose the amount and the account; the plan raises it there, and *Withdrawn* takes it off
+    the cash.
 
-Without groups, maximums, buying orders or a conversion fee, the optimiser is given exactly the same problem as before.
+Without groups, maximums, buying orders, a conversion fee or spending tiers, the optimiser is given exactly the same problem as before.
 
 ### Removed
 - **Per-security account restrictions and priorities** (Securities page, *Restricted* / *Prioritized*). Buying orders
@@ -57,8 +65,9 @@ Without groups, maximums, buying orders or a conversion fee, the optimiser is gi
   are dropped; a note on the Buying order card lists what was done, including any security that was allowed in only
   some accounts of a type (a buying order is per account type, so it's now allowed in all of them).
 
-> **Upgrading:** five tables and five columns (`securities.portfolio_cap_pct`, `portfolios.buying_order_notice`,
-> `portfolios.fx_fee_tiers`, `pending_redemptions.reinvest`, `rebalance_transactions.awaiting_redemption`) are added on startup. Redemptions
+> **Upgrading:** five tables and thirteen columns (`securities.portfolio_cap_pct`, `portfolios.buying_order_notice`,
+> `portfolios.fx_fee_tiers`, `pending_redemptions.reinvest`, `rebalance_transactions.awaiting_redemption`,
+> `allocation_group_members.min_years`, and seven spending-tier columns on `portfolios`) are added on startup. Redemptions
 > already pending are set to reinvest, and Securities-page restrictions are converted into buying orders (check
 > Settings → Buying order). Saving a group replaces its classes' own targets; deleting it leaves them without one, to
 > be set again on the Targets page.

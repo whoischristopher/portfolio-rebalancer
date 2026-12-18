@@ -130,9 +130,18 @@ def build_problem(portfolio, exchange_rates, allow_taxable_sells: bool) -> tuple
         if r.reinvest is not False:
             awaiting[r.account_id] = awaiting.get(r.account_id, 0.0) + _expected_proceeds(r, base, exchange_rates)
 
+    # Spending tiers: a withdrawal planned to fund external cash leaves the account's cash now,
+    # so the plan raises it there (selling as needed) and balances what stays.
+    from services.spending import planned_withdrawal
+    withdrawal = planned_withdrawal(portfolio)
+    taking = {}
+    if withdrawal and any(a.id == withdrawal["account_id"] for a in accounts):
+        taking[withdrawal["account_id"]] = withdrawal["amount"]
+
     acc_in = [AccountIn(
         id=a.id, name=a.name, taxable=not a.is_registered, currency=a.currency or base,
-        cash=convert_to_base(a.cash_balance or 0.0, a.currency or base, base, exchange_rates) + awaiting.get(a.id, 0.0),
+        cash=(convert_to_base(a.cash_balance or 0.0, a.currency or base, base, exchange_rates) + awaiting.get(a.id, 0.0)
+              - taking.get(a.id, 0.0)),
         awaiting=awaiting.get(a.id, 0.0),
     ) for a in accounts]
     pos_in = []
@@ -147,6 +156,10 @@ def build_problem(portfolio, exchange_rates, allow_taxable_sells: bool) -> tuple
             pos_in.append(PositionIn(
                 account_id=acc.id, security_id=h.security_id, quantity=q, book_value=bv,
             ))
+    for a in accounts:
+        if a.id in taking:
+            notes.append(f"Withdrawal to fund external cash: {fmt_money(taking[a.id], base, base, 0)} from {a.name} – "
+                         "planned as cash leaving the account. Mark it done on the Rebalance page once withdrawn.")
     if pending:
         notes.append("Units with a pending redemption request are left out of this plan "
                      "(treated as already redeemed).")

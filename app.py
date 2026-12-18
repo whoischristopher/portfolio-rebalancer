@@ -45,6 +45,7 @@ from services.prices import (
     reuse_price_elsewhere,
 )
 from rebalancer import generate_plan
+from services.spending import summary as spending_summary
 from services.db_guard import check_database_present
 from services.money import fmt_money
 from services.entry import (
@@ -1361,6 +1362,7 @@ def rebalance():
         pending_redemptions=PendingRedemption.query.filter_by(
             portfolio_id=P.id, status='pending').order_by(PendingRedemption.requested_on).all(),
         today=datetime.utcnow().date(),
+        spending=spending_summary(P),
         review_items=due_items(P),
         review_max_days=max_age_days(P),
         # The plan the user was asking for when the price check interrupted it
@@ -1541,6 +1543,56 @@ def _replan(confirmed_stays=True):
     prev = _plan_summary() or {}
     return _regenerate_plan(prev.get('override'), loss_switch=bool(prev.get('loss_switch_accepted')),
                             trim=bool(prev.get('trim_accepted')), keep_review=confirmed_stays)
+
+
+@app.route('/rebalance/withdrawal', methods=['POST'])
+@login_required
+def set_withdrawal():
+    """Spending tiers: plan (or cancel) a withdrawal to fund external cash, then re-plan."""
+    P = current_portfolio()
+    if request.form.get('cancel'):
+        P.planned_withdrawal = None
+        db.session.commit()
+        _regenerate_after_change('Withdrawal cancelled.')
+        return redirect(url_for('rebalance', _anchor='withdrawal'))
+    account = _get(Account, request.form.get('account_id'))
+    try:
+        amount = _form_float('amount', None)
+    except ValueError as exc:
+        flash(str(exc), 'error')
+        return redirect(url_for('rebalance', _anchor='withdrawal'))
+    if amount is None or amount <= 0:
+        flash('Enter the amount to withdraw.', 'error')
+        return redirect(url_for('rebalance', _anchor='withdrawal'))
+    P.planned_withdrawal = json.dumps({'account_id': account.id, 'amount': round(amount, 2)})
+    db.session.commit()
+    _regenerate_after_change(f'Withdrawal of {fmt_money(amount, P.base_currency, P.base_currency, 0)} from '
+                             f'{account.name} planned.')
+    return redirect(url_for('rebalance', _anchor='withdrawal'))
+
+
+@app.route('/rebalance/withdrawal/done', methods=['POST'])
+@login_required
+def withdrawal_done():
+    """The planned withdrawal left the account: take it off its cash and re-plan."""
+    from services.spending import planned_withdrawal
+    P = current_portfolio()
+    w = planned_withdrawal(P)
+    if w is None:
+        return redirect(url_for('rebalance'))
+    account = _get(Account, w['account_id'])
+    base = P.base_currency or 'CAD'
+    amount = convert_to_base(w['amount'], base, account.currency or base, get_exchange_rates(P))
+    if (account.cash_balance or 0.0) < amount - 0.01:
+        flash(f'{account.name} has {fmt_money(account.cash_balance or 0.0, account.currency or base, base, 0)} of cash, '
+              f'less than the withdrawal. Record the sales in that account first.', 'error')
+        return redirect(url_for('rebalance', _anchor='withdrawal'))
+    account.cash_balance = (account.cash_balance or 0.0) - amount
+    P.planned_withdrawal = None
+    db.session.commit()
+    _regenerate_after_change(f'Withdrawal recorded: {account.name} cash reduced by '
+                             f'{fmt_money(amount, account.currency or base, base, 0)}.')
+    return redirect(url_for('rebalance'))
 
 
 def _regenerate_after_change(message):
@@ -1850,7 +1902,58 @@ def settings():
     return render_template('settings.html', user=current_user, portfolio=P, other_portfolios=others,
                            manual_price_max_days=max_age_days(P), groups=_group_summaries(P),
                            class_orders=_class_order_summaries(P), buying_order_notice=_buying_order_notice(P),
-                           fx_rows=(P.fx_tiers + [('', '')] * FX_TIER_ROWS)[:max(FX_TIER_ROWS, len(P.fx_tiers))])
+                           fx_rows=(P.fx_tiers + [('', '')] * FX_TIER_ROWS)[:max(FX_TIER_ROWS, len(P.fx_tiers))],
+                           spending=spending_summary(P))
+
+
+@app.route('/settings/spending', methods=['POST'])
+@login_required
+def update_spending():
+    """Spending tiers: yearly need (indexed from its as-of date), when withdrawals start,
+    how early the short-term minimums apply, and the external cash target in years."""
+    P = current_portfolio()
+    f = request.form
+
+    def num(key, label, lo, hi):
+        raw = (f.get(key) or '').strip().replace(',', '').replace('$', '').rstrip('%')
+        if not raw:
+            return None
+        try:
+            v = float(raw)
+        except ValueError:
+            raise ValueError(f'{label} must be a number.')
+        if not lo <= v <= hi:
+            raise ValueError(f'{label} must be between {lo:g} and {hi:g}.')
+        return v
+
+    def day(key, label):
+        raw = (f.get(key) or '').strip()
+        if not raw:
+            return None
+        try:
+            return datetime.strptime(raw, '%Y-%m-%d').date()
+        except ValueError:
+            raise ValueError(f'{label} must be a date.')
+
+    try:
+        need = num('spending_need', 'Yearly spending need', 0, 1e9)
+        values = dict(
+            spending_need=need or None,
+            spending_as_of=day('spending_as_of', 'As of') or (date.today() if need else None),
+            spending_index_pct=num('spending_index_pct', 'Indexing', 0, 20) or 0.0,
+            retirement_date=day('retirement_date', 'Withdrawals start'),
+            tiers_lead_years=num('tiers_lead_years', 'Years before', 0, 30) or 0.0,
+            external_cash_years=num('external_cash_years', 'External cash years', 0, 50) or None)
+    except ValueError as exc:
+        flash(str(exc), 'error')
+        return redirect(url_for('settings', _anchor='spending'))
+    for k, v in values.items():
+        setattr(P, k, v)
+    if not need:
+        P.planned_withdrawal = None
+    db.session.commit()
+    flash('Spending tiers saved.' if need else 'Spending tiers turned off.', 'success')
+    return redirect(url_for('settings', _anchor='spending'))
 
 
 def _buying_order_notice(P):
@@ -1972,7 +2075,8 @@ def _group_form(P, grp, form=None):
             'ac': ac, 'current': pct.get(ac.id, 0.0), 'target': targets.get(ac.id), 'elsewhere': elsewhere.get(ac.id),
             'on': form.get(f'member_{ac.id}') == 'on' if form else m is not None,
             'min': form.get(f'min_{ac.id}', '') if form else num(m and m.min_percentage),
-            'max': form.get(f'max_{ac.id}', '') if form else num(m and m.max_percentage)})
+            'max': form.get(f'max_{ac.id}', '') if form else num(m and m.max_percentage),
+            'years': form.get(f'years_{ac.id}', '') if form else num(m and m.min_years)})
     saved = {}
     for pref in (grp.preferences if grp else []):
         saved.setdefault(pref.account_type, []).append(str(pref.security_id))
@@ -1985,6 +2089,7 @@ def _group_form(P, grp, form=None):
     securities = [s for s in _p_securities() if not s.is_hybrid and s.asset_class is not None]
     caps = {s.id: form.get(f'cap_{s.id}', '') if form else num(s.portfolio_cap_pct) for s in securities}
     return render_template('edit_group.html', group=grp, classes=classes, orders=orders, securities=securities, caps=caps,
+                           spending=spending_summary(P),
                            name=form.get('name', '') if form else (grp.name if grp else ''),
                            target=form.get('target', '') if form else (num(grp.target_percentage) if grp else ''))
 
@@ -2173,7 +2278,8 @@ def _copy_setup(src, dst):
         db.session.add(AllocationGroup(
             portfolio_id=dst.id, name=grp.name, target_percentage=grp.target_percentage,
             members=[AllocationGroupMember(asset_class_id=ac_map[m.asset_class_id].id, min_percentage=m.min_percentage,
-                                           max_percentage=m.max_percentage) for m in grp.members],
+                                           max_percentage=m.max_percentage, min_years=m.min_years)
+                     for m in grp.members],
             preferences=[GroupAccountPreference(account_type=x.account_type, rank=x.rank,
                                                 security_id=sec_map[x.security_id].id) for x in grp.preferences]))
     for ac in src.asset_classes:                  # a class's own buying order, likewise

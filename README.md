@@ -14,6 +14,7 @@ superficial losses in check. Built for Canadian investors (CAD base currency, US
 - [Securities](#securities)
 - [Prices and exchange rates](#prices-and-exchange-rates)
 - [Asset class groups](#asset-class-groups)
+- [Spending tiers](#spending-tiers)
 - [How the rebalancer works](#how-the-rebalancer-works)
 - [Recording executed trades](#recording-executed-trades)
 - [Multiple portfolios](#multiple-portfolios)
@@ -215,6 +216,30 @@ All percentages are of the whole portfolio, cash included.
   is trimmed unless you accept.
 - A class can be in one group only, the target must be between the sum of the minimums and the sum of the maximums, and
   all targets (groups included) must total 100% before a plan is made.
+
+## Spending tiers
+Optional (Settings → *Spending tiers*), for when you draw on the portfolio. Set per portfolio, so two portfolios can
+retire at different times.
+
+| Tier | What it is | What the app does |
+|---|---|---|
+| T1 – external cash | Years of spending kept outside the portfolio (bank, HISA) | Shows the target only (years × spending). It doesn't track that money. |
+| T2 – short-term | A class in a group, e.g. short-term bonds inside Bonds | Minimum in **years of spending** (group page, *Min. years of spending*) |
+| T3 – broad | The rest of the group | As before |
+
+- **Spending need:** a yearly amount as of a date, indexed by a % a year (default 2%). Every amount shown is today's.
+- **When it applies:** T2 minimums apply from *Withdrawals start* less *Build T2 this many years before*, or right
+  away with no date. Until then nothing changes.
+- **T2 minimum:** the larger of the class's % minimum and its years × spending, never above its maximum. Within the
+  balanced band of it, new money goes there first, as for any minimum. Short by **more than the band**, it's treated as
+  drift outside the band: the plan tops it up, selling the rest of the group in registered accounts (or non-registered
+  holdings at a loss) to rebuy it if new money isn't enough. The plan notes say so.
+- **Withdrawal prompt:** from *Withdrawals start*, the Rebalance page asks *Do you need to withdraw from the portfolio to
+  fund external cash?* and shows the T1 target. Enter an amount and **choose the account** – which one to draw from is a
+  tax decision (RRSP/RRIF withdrawals are income, LIRA withdrawals are restricted). The plan treats it as cash leaving
+  that account: it raises the amount there and balances what stays. Once you've withdrawn it, *Withdrawn* takes it off
+  the account's cash (refused while the cash isn't there yet).
+- Not yet: choosing the withdrawal account for you, and regular retirement withdrawals (phase 2).
 
 ## How the rebalancer works
 The plan comes from an optimiser (mixed-integer program, solved with HiGHS via SciPy) that weighs all possible trades
