@@ -302,6 +302,9 @@ class RebalanceTransaction(db.Model):
     # accepts). Kept per trade so base-currency ACB can be rebuilt later.
     fx_rate = db.Column(db.Float, nullable=True)
     fx_rate_source = db.Column(db.String(20), nullable=True)  # 'boc' | 'manual' | 'spot'
+    # A buy paid for by the expected proceeds of a pending redemption: shown, but it can't be
+    # recorded until the money arrives (the plan is rebuilt then anyway).
+    awaiting_redemption = db.Column(db.Boolean, default=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     
     account = db.relationship('Account')
@@ -314,7 +317,10 @@ class RebalanceTransaction(db.Model):
 
 class PendingRedemption(db.Model):
     '''A redemption request filed for an illiquid holding, paid out months later.
-    While pending, the units are left out of rebalancing (treated as already gone).'''
+    While pending, the units are left out of rebalancing. With reinvest (the default) the
+    expected proceeds are earmarked as cash in the account: the plan spends them, and the
+    buys they pay for wait until the money arrives. Without it (money to be withdrawn) the
+    proceeds are left out too.'''
     __tablename__ = 'pending_redemptions'
 
     id = db.Column(db.Integer, primary_key=True)
@@ -328,6 +334,7 @@ class PendingRedemption(db.Model):
     status = db.Column(db.String(10), default='pending')    # pending | received | cancelled
     received_on = db.Column(db.Date, nullable=True)
     proceeds = db.Column(db.Float, nullable=True)           # security currency
+    reinvest = db.Column(db.Boolean, default=True)          # False = proceeds will be withdrawn
 
     account = db.relationship('Account')
     security = db.relationship('Security')

@@ -19,6 +19,7 @@ Taxable-sell modes (Portfolio.taxable_sell_mode):
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime, timedelta
 
 from sqlalchemy import and_, or_
@@ -27,6 +28,7 @@ from extensions import db
 from models import (BUY_CLOSED, BUY_EXISTING, Account, AssetClass, Holding, PendingRedemption, RebalanceTransaction,
                     Security, SecurityPreference)
 from services.fx import convert_to_base, get_exchange_rates
+from services.money import fmt_money
 from dataclasses import replace
 
 from services.groups import account_type_key, buying_orders, grouped_class_ids, optimizer_groups, single_targets, total_target
@@ -126,15 +128,21 @@ def build_problem(portfolio, exchange_rates, allow_taxable_sells: bool) -> tuple
     levels = _buy_levels(portfolio, accounts, securities)
     sl_groups = _apply_migrations(portfolio, sec_in, securities, accounts, levels, notes)
 
-    acc_in = [AccountIn(
-        id=a.id, name=a.name, taxable=not a.is_registered, currency=a.currency or base,
-        cash=convert_to_base(a.cash_balance or 0.0, a.currency or base, base, exchange_rates),
-    ) for a in accounts]
-
-    # Units with a redemption request filed are on their way out: plan as if gone.
-    pending = {}
+    # Units with a redemption request filed are on their way out: plan as if gone. Unless
+    # the money is to be withdrawn, the expected proceeds are earmarked as cash in the same
+    # account, so the plan neither spends other cash on the gap they'll fill nor waits for
+    # them to plan the rest; the buys they pay for are marked as waiting (_to_transactions).
+    pending, awaiting = {}, {}
     for r in PendingRedemption.query.filter_by(portfolio_id=portfolio.id, status="pending").all():
         pending[(r.account_id, r.security_id)] = pending.get((r.account_id, r.security_id), 0.0) + r.quantity
+        if r.reinvest is not False:
+            awaiting[r.account_id] = awaiting.get(r.account_id, 0.0) + _expected_proceeds(r, base, exchange_rates)
+
+    acc_in = [AccountIn(
+        id=a.id, name=a.name, taxable=not a.is_registered, currency=a.currency or base,
+        cash=convert_to_base(a.cash_balance or 0.0, a.currency or base, base, exchange_rates) + awaiting.get(a.id, 0.0),
+        awaiting=awaiting.get(a.id, 0.0),
+    ) for a in accounts]
     pos_in = []
     for acc in accounts:
         for h in acc.holdings:
@@ -150,6 +158,11 @@ def build_problem(portfolio, exchange_rates, allow_taxable_sells: bool) -> tuple
     if pending:
         notes.append("Units with a pending redemption request are left out of this plan "
                      "(treated as already redeemed).")
+    for a in accounts:
+        if awaiting.get(a.id):
+            notes.append(f"{a.name}: about {fmt_money(awaiting[a.id], base, base, 0)} of redemption proceeds is "
+                         "counted as cash on its way. Buys it pays for are marked \"waiting\" and can be placed "
+                         "once you mark the redemption received.")
 
     holding_limits = _holding_limits(accounts, securities, base, exchange_rates)
 
@@ -180,6 +193,16 @@ def build_problem(portfolio, exchange_rates, allow_taxable_sells: bool) -> tuple
     )
     groups, caps, group_notes = optimizer_groups(portfolio, accounts)
     return apply_groups(problem, groups, caps), notes + group_notes
+
+
+def _expected_proceeds(r, base, exchange_rates) -> float:
+    """What a pending redemption should pay out, in base currency: its units at the
+    security's current price (the holding's own price when there's no other)."""
+    price = r.security.last_price
+    if not price:
+        h = Holding.query.filter_by(account_id=r.account_id, security_id=r.security_id).first()
+        price = h.price if h else 0.0
+    return convert_to_base(r.quantity * (price or 0.0), r.security.currency, base, exchange_rates)
 
 
 def _holding_limits(accounts, securities, base, exchange_rates) -> dict:
@@ -428,18 +451,63 @@ def _summarise(result, problem) -> dict:
     }
 
 
-def _to_transactions(portfolio, result) -> list:
+MIN_SPLIT_BUY = 1_000.0   # base currency: smaller "buy now" parts of a split buy aren't worth a ticket
+
+
+def split_awaiting(trades, accounts, trade_cost: float = 0.0) -> list[tuple]:
+    """[(trade, awaiting)]: which buys can be placed now and which wait for redemption proceeds.
+
+    An account's `awaiting` cash (AccountIn) is in its cash for the solve but not there yet.
+    What's there now – cash, plus what the plan sells in that account – pays for whole buys
+    first, biggest first, so as few as possible are split. If cash is still left, the
+    biggest waiting buy is split into the part it pays for (whole units, when that's at least
+    MIN_SPLIT_BUY) and the part that waits. Accounts with nothing awaiting are left as they are."""
+    waiting_in = {a.id: a for a in accounts if a.awaiting > 0.005}
+    if not waiting_in:
+        return [(t, False) for t in trades]
+    now_cash = {a_id: a.cash - a.awaiting for a_id, a in waiting_in.items()}
+    for t in trades:
+        if t.account_id in now_cash and t.action == "SELL":
+            now_cash[t.account_id] += t.amount_base - trade_cost
+    out, waiting = [], []
+    for t in sorted(trades, key=lambda t: -t.amount_base):
+        if t.account_id not in now_cash or t.action != "BUY":
+            out.append((t, False))
+        elif t.amount_base + trade_cost <= now_cash[t.account_id] + 0.01:
+            now_cash[t.account_id] -= t.amount_base + trade_cost
+            out.append((t, False))
+        else:
+            waiting.append(t)
+    for t in waiting:
+        left = now_cash[t.account_id]
+        unit = t.amount_base / t.quantity if t.quantity else 0.0
+        units_now = math.floor((left - trade_cost) / unit + 1e-9) if unit > 0 and left > trade_cost else 0
+        units_now = min(units_now, math.floor(t.quantity))
+        if units_now > 0 and units_now * unit >= MIN_SPLIT_BUY:
+            out.append((replace(t, quantity=units_now, amount_base=units_now * unit, is_final=False), False))
+            rest = t.quantity - units_now
+            out.append((replace(t, quantity=rest, amount_base=rest * unit), True))
+            now_cash[t.account_id] = left - units_now * unit - trade_cost
+        else:
+            out.append((t, True))
+    return out
+
+
+def _to_transactions(portfolio, result, problem=None) -> list:
     acc_names = {a.id: a.name for a in Account.query.filter_by(portfolio_id=portfolio.id).all()}
+    pairs = (split_awaiting(result.trades, problem.accounts, problem.trade_cost) if problem is not None
+             else [(t, False) for t in result.trades])
     buy_volume = {}
-    for t in result.trades:
+    for t, _ in pairs:
         if t.action == "BUY":
             buy_volume[t.account_id] = buy_volume.get(t.account_id, 0.0) + t.amount_base
-    # Accounts with the biggest buys first; within an account, sells before buys.
-    ordered = sorted(result.trades, key=lambda t: (
-        -buy_volume.get(t.account_id, 0.0), acc_names.get(t.account_id, ""),
-        0 if t.action == "SELL" else 1, -t.amount_base))
+    # Accounts with the biggest buys first; within an account, sells before buys. Buys waiting
+    # for redemption proceeds come after everything that can be placed now.
+    ordered = sorted(pairs, key=lambda p: (
+        p[1], -buy_volume.get(p[0].account_id, 0.0), acc_names.get(p[0].account_id, ""),
+        0 if p[0].action == "SELL" else 1, -p[0].amount_base))
     txns = []
-    for n, t in enumerate(ordered, 1):
+    for n, (t, waiting) in enumerate(ordered, 1):
         txns.append(RebalanceTransaction(
             user_id=portfolio.user_id, portfolio_id=portfolio.id,
             account_id=t.account_id, security_id=t.security_id,
@@ -447,6 +515,7 @@ def _to_transactions(portfolio, result) -> list:
             amount=round(t.quantity * t.price_native, 2), currency=t.currency,
             execution_order=n, is_final_trade=t.is_final,
             realized_gain=t.realized_gain, requires_user_selection=False,
+            awaiting_redemption=waiting,
         ))
     return txns
 
@@ -577,7 +646,8 @@ def generate_plan(portfolio, taxable_override: str | None = None, loss_switch: b
     if mode == "allow" or "offer" in summary:
         summary["notes"] += _managed_book_value_notes(portfolio)
 
-    txns = _to_transactions(portfolio, result)
+    txns = _to_transactions(portfolio, result, problem)
+    summary["awaiting_trades"] = sum(1 for t in txns if t.awaiting_redemption)
     RebalanceTransaction.query.filter_by(portfolio_id=portfolio.id, executed=False).delete()
     for t in txns:
         db.session.add(t)
