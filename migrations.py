@@ -59,6 +59,9 @@ ADDED_COLUMNS = [
     ('holdings', 'valued_at', 'DATETIME'),
     ('portfolios', 'manual_price_max_days', 'INTEGER DEFAULT 3'),
     ('securities', 'portfolio_cap_pct', 'FLOAT'),
+    # Earmarked redemption proceeds
+    ('pending_redemptions', 'reinvest', 'BOOLEAN DEFAULT TRUE'),
+    ('rebalance_transactions', 'awaiting_redemption', 'BOOLEAN DEFAULT FALSE'),
 ]
 
 # Tables scoped to a portfolio. Those with a user_id column are backfilled from it.

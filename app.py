@@ -1530,10 +1530,13 @@ def add_redemption():
         user_id=current_user.id, portfolio_id=account.portfolio_id, account_id=account.id, security_id=security_id, quantity=units,
         requested_on=_parse_date(request.form.get('requested_on')) or datetime.utcnow().date(),
         expected_on=_parse_date(request.form.get('expected_on')),
+        reinvest=request.form.get('withdraw') != '1',
     ))
     db.session.commit()
     _regenerate_after_change(f'Recorded redemption request: {units:g} units of {holding.security.ticker} '
-                             f'in {account.name}. Those units are now left out of the plan.')
+                             f'in {account.name}. Those units are now left out of the plan'
+                             + (', and the proceeds are planned as withdrawn.' if request.form.get('withdraw') == '1'
+                                else '; the expected proceeds are earmarked for the buys marked "waiting".'))
     return redirect(url_for('rebalance'))
 
 
@@ -1583,6 +1586,21 @@ def receive_redemption(redemption_id):
     return redirect(url_for('rebalance'))
 
 
+@app.route('/redemptions/<int:redemption_id>/reinvest', methods=['POST'])
+@login_required
+def set_redemption_reinvest(redemption_id):
+    """Switch a pending redemption between reinvesting its proceeds and withdrawing them."""
+    r = _get(PendingRedemption, redemption_id)
+    if r.status != 'pending':
+        flash('Redemption not found', 'error')
+        return redirect(url_for('rebalance'))
+    r.reinvest = request.form.get('reinvest') == '1'
+    db.session.commit()
+    _regenerate_after_change(f'{r.security.ticker} redemption: proceeds now planned as '
+                             + ('reinvested.' if r.reinvest else 'withdrawn (left out of the plan).'))
+    return redirect(url_for('rebalance'))
+
+
 @app.route('/redemptions/<int:redemption_id>/cancel', methods=['POST'])
 @login_required
 def cancel_redemption(redemption_id):
@@ -1608,6 +1626,10 @@ def execute_rebalance_transaction(transaction_id):
         txn.security_id = _get(Security, security_id).id
     if txn.executed:
         flash('That trade has already been recorded.', 'error')
+        return redirect(url_for('rebalance'))
+    if txn.awaiting_redemption:
+        flash('That buy is paid for by redemption proceeds that haven\'t arrived yet. Mark the redemption '
+              'received first; the plan is rebuilt with the actual amount.', 'error')
         return redirect(url_for('rebalance'))
     try:
         account = _get(Account, txn.account_id)

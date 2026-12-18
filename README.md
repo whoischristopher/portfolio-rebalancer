@@ -74,7 +74,10 @@ Securities and Targets can be edited on their own pages.
 - **Illiquid** (private funds and similar): bought but never sold. If they alone exceed their class's target, the
   other targets shrink proportionally; beyond the band, the Rebalance page suggests a redemption request (how many
   units, from which accounts – registered first). Recorded requests are left out of planning until you mark them
-  received, which updates units, book value, cash and realised gain in one step.
+  received, which updates units, book value, cash and realised gain in one step. Meanwhile their expected proceeds
+  are earmarked as cash in the same account: the plan spends them there, and the buys they pay for are shown as
+  *waiting* and can't be recorded until the money arrives. Mark a request *Withdraw* if the money is leaving the
+  portfolio; its proceeds are then left out of the plan.
 - **Provider-managed** (e.g. a direct-indexing account held as one security at $1/unit): traded like any other
   taxable position, but the superficial-loss checks are skipped for it – the provider's underlying trades are the
   real dispositions – and its book value needs regular updates from your statements (see above).

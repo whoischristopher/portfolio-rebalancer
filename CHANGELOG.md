@@ -24,10 +24,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Maximum share of the portfolio per security** (group page, or Add/Edit security): buys stop there, across all
   accounts; growing past it never causes a sale.
 
+- **Earmarked redemption proceeds.** While a redemption of an illiquid holding is pending, its expected proceeds
+  (units × today's price) count as cash in the account they'll be paid into. The plan spends them there instead of
+  making up the gap with trades elsewhere, and the buys they pay for are listed last, marked *Waiting for redemption
+  proceeds*. They can't be recorded until the redemption is marked received, which rebuilds the plan with the actual
+  amount. Cash already in the account is still invested now: whole buys first, then part of the largest waiting buy
+  (at least $1,000).
+  - *Withdraw* (when recording the request, or switched later in *Pending Redemptions*) leaves the proceeds out, as
+    before, for money that is leaving the portfolio.
+
 Without groups or maximums, the optimiser is given exactly the same problem as before.
 
-> **Upgrading:** three tables and a column (`securities.portfolio_cap_pct`) are added on startup. Saving a group
-> replaces its classes' own targets; deleting it leaves them without one, to be set again on the Targets page.
+> **Upgrading:** three tables and three columns (`securities.portfolio_cap_pct`, `pending_redemptions.reinvest`,
+> `rebalance_transactions.awaiting_redemption`) are added on startup. Redemptions already pending are set to reinvest.
+> Saving a group replaces its classes' own targets; deleting it leaves them without one, to be set again on the Targets page.
 
 ### Fixed
 - Add/Edit security no longer insists on a single asset class when a split across several is entered. The field is
