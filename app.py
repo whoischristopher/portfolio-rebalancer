@@ -1749,7 +1749,8 @@ def settings():
                             .order_by(Portfolio.id).all()
     return render_template('settings.html', user=current_user, portfolio=P, other_portfolios=others,
                            manual_price_max_days=max_age_days(P), groups=_group_summaries(P),
-                           class_orders=_class_order_summaries(P), buying_order_notice=_buying_order_notice(P))
+                           class_orders=_class_order_summaries(P), buying_order_notice=_buying_order_notice(P),
+                           fx_rows=(P.fx_tiers + [('', '')] * FX_TIER_ROWS)[:max(FX_TIER_ROWS, len(P.fx_tiers))])
 
 
 def _buying_order_notice(P):
@@ -1899,6 +1900,33 @@ def delete_group(group_id):
     return redirect(url_for('targets'))
 
 
+FX_TIER_ROWS = 6
+
+
+def _parse_fx_tiers(form) -> list:
+    """[[from amount, % fee], …] from the Settings rows fx_from_N / fx_pct_N. Blank rows are
+    skipped; the first must start at 0 and the amounts must go up. Raises ValueError."""
+    tiers = []
+    for n in range(1, FX_TIER_ROWS + 1):
+        raw_from = (form.get(f'fx_from_{n}') or '').strip().replace(',', '').replace('$', '')
+        raw_pct = (form.get(f'fx_pct_{n}') or '').strip().rstrip('%')
+        if not raw_from and not raw_pct:
+            continue
+        try:
+            lo, pct = float(raw_from or 0), float(raw_pct or 0)
+        except ValueError:
+            raise ValueError('Conversion fee rows need an amount and a percentage.')
+        if lo < 0 or not 0 <= pct <= 100:
+            raise ValueError('Conversion fee amounts must be 0 or more, and fees between 0% and 100%.')
+        tiers.append([lo, pct])
+    tiers.sort()
+    if tiers and tiers[0][0] != 0:
+        raise ValueError('The first conversion fee row must start at 0, so every amount has a fee.')
+    if len({lo for lo, _ in tiers}) != len(tiers):
+        raise ValueError('Two conversion fee rows start at the same amount.')
+    return tiers if any(pct for _, pct in tiers) else []
+
+
 @app.route('/settings/update', methods=['POST'])
 @login_required
 def update_settings():
@@ -1931,6 +1959,13 @@ def update_settings():
         except ValueError:
             flash('Loss-switch threshold must be a percentage', 'error')
             return redirect(url_for('settings'))
+    if request.form.get('fx_tiers_shown') == '1':
+        try:
+            tiers = _parse_fx_tiers(request.form)
+        except ValueError as exc:
+            flash(str(exc), 'error')
+            return redirect(url_for('settings'))
+        P.fx_fee_tiers = json.dumps(tiers) if tiers else None
     P.sl_link_portfolio_id = link
     raw = (request.form.get('manual_price_max_days') or '').strip()
     if raw:

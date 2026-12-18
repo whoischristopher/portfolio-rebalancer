@@ -218,6 +218,9 @@ class Problem:
     buy_levels: dict[tuple[int, int], int]
     threshold_pp: float = 0.5
     trade_cost: float = 0.0                   # base currency per trade
+    # Currency conversion fee by size of the conversion: [(from amount in base, % fee), …],
+    # ascending from 0. Empty = conversions are free (spot rate). See fx_fee().
+    fx_tiers: list = field(default_factory=list)
     allow_taxable_sells: bool = True
     allow_loss_sells: bool = False            # taxable sells at a loss even when taxable sells aren't allowed
     # Accepted loss switches: (account_id, security_id) of phased-out taxable holdings at a
@@ -342,6 +345,27 @@ class _Vars:
         self.lb.append(lb); self.ub.append(ub); self.c.append(cost); self.integ.append(1 if integer else 0)
         self.n += 1
         return self.n - 1
+
+
+def fx_fee(amount: float, tiers) -> tuple[float, float]:
+    """(fee, % rate) for converting *amount* (base currency, either direction) under *tiers*."""
+    amount, pct = abs(amount), 0.0
+    for lo, rate in tiers:
+        if amount >= lo - 1e-9:
+            pct = rate
+    return amount * pct / 100, pct
+
+
+def _fx_conversions(p, trades) -> dict:
+    """{(account_id, currency): net base $ of that currency bought (+) or sold (−)} for trades
+    in a currency other than the account's."""
+    acc_ccy = {a.id: a.currency for a in p.accounts}
+    out: dict[tuple, float] = {}
+    for t in trades:
+        if t.currency != acc_ccy.get(t.account_id):
+            key = (t.account_id, t.currency)
+            out[key] = out.get(key, 0.0) + (1 if t.action == "BUY" else -1) * t.amount_base
+    return out
 
 
 def solve(p: Problem) -> Result:
@@ -617,8 +641,39 @@ def _solve(p: Problem, relocate: dict | None = None) -> Result:
         if i["held"] > 0:
             row({i["s"]: 1, i["z"]: i["held"]}, i["held"], np.inf)
 
+    # Currency conversion fees: per account and foreign currency, the net amount converted
+    # (either way) falls in exactly one tier, whose rate applies to all of it.
+    fx_fee_vars: dict[int, dict] = {}                 # account_id -> {segment var: rate}
+    if p.fx_tiers:
+        for a in p.accounts:
+            for ccy in sorted({i["sec"].currency for i in pairs if i["acct"].id == a.id} - {a.currency}):
+                legs = [i for i in pairs if i["acct"].id == a.id and i["sec"].currency == ccy]
+                cap = sum((V.ub[i["b"]] + V.ub[i["s"]]) * i["sec"].price for i in legs)
+                if not math.isfinite(cap) or cap <= 0:
+                    continue
+                up, down = V.add(0, cap), V.add(0, cap)
+                net = {up: -1, down: 1}
+                for i in legs:
+                    net[i["b"]] = i["sec"].price
+                    net[i["s"]] = -i["sec"].price
+                row(net, 0, 0)
+                segs, picks = {up: -1, down: -1}, {}
+                for n, (lo_t, rate) in enumerate(p.fx_tiers):
+                    if lo_t > cap:
+                        break
+                    hi_t = min(p.fx_tiers[n + 1][0], cap) if n + 1 < len(p.fx_tiers) else cap
+                    z = V.add(0, 1, integer=True)
+                    seg = V.add(0, hi_t, cost=rate / 100)
+                    row({seg: 1, z: -hi_t}, -np.inf, 0)
+                    row({seg: 1, z: -lo_t}, 0, np.inf)
+                    segs[seg] = 1
+                    picks[z] = 1
+                    fx_fee_vars.setdefault(a.id, {})[seg] = rate / 100
+                row(segs, 0, 0)                                   # the tiers add up to what's converted
+                row(picks, -np.inf, 1)                            # … and only one of them is used
+
     for a in p.accounts:  # cash feasibility per account
-        coefs = {}
+        coefs = dict(fx_fee_vars.get(a.id, {}))
         for i in pairs:
             if i["acct"].id != a.id:
                 continue
@@ -728,6 +783,10 @@ def _solve(p: Problem, relocate: dict | None = None) -> Result:
         rows2.append({v: 1 for v in tickets}); lo2.append(-np.inf); hi2.append(n_trades)
         if gain_coef:
             rows2.append(gain_coef); lo2.append(-np.inf); hi2.append(stage1_gain + 1.0)
+        fee_coef = {v: r for fees in fx_fee_vars.values() for v, r in fees.items()}
+        if fee_coef:                                     # … and no more conversion fees
+            rows2.append(fee_coef); lo2.append(-np.inf)
+            hi2.append(sum(res.x[v] * c for v, c in fee_coef.items()) + 1.0)
         res2 = run(costs2, rows2, lo2, hi2)
         if res2.x is not None:
             res, costs_used = res2, costs2
@@ -777,6 +836,10 @@ def _solve(p: Problem, relocate: dict | None = None) -> Result:
     # ---- fractional final buy: put leftover cash into this account's buys -- #
     # Goes to the buy whose asset class is furthest below target, never pushing a
     # class past the top of its band.  No new tickets are created.
+    if p.fx_tiers:                       # the fees come out of the account's cash too
+        for (a_id, _), amt in _fx_conversions(p, trades).items():
+            cash_left[a_id] -= fx_fee(amt, p.fx_tiers)[0]
+    top_rate = max((r for _, r in p.fx_tiers), default=0.0) / 100
     if p.fractional_final:
         for a in p.accounts:
             buys = [t for t in trades if t.account_id == a.id and t.action == "BUY"]
@@ -793,28 +856,38 @@ def _solve(p: Problem, relocate: dict | None = None) -> Result:
                     w = sh.limit.weights.get(s.id)
                     if w:
                         room = min(room, (sh.cap - sh.after(trades)) / w)
+                if s.currency != a.currency:
+                    room = min(room, cash_left[a.id] / (1 + top_rate))   # leave room for the fee
                 extra = math.floor(room / s.price * 1e4) / 1e4
                 if extra <= 0:
                     continue
                 t.quantity = round(t.quantity + extra, 4)
                 t.amount_base = t.quantity * s.price
                 t.is_final = True
-                cash_left[a.id] -= extra * s.price
+                cash_left[a.id] -= extra * s.price * (1 + (top_rate if s.currency != a.currency else 0.0))
                 shift(s, extra * s.price)
                 if cash_left[a.id] < 0.01:
                     break
 
     # ---- FX conversions the user must do before buying ------------------- #
-    # Accounts hold cash in one currency in this app; flag net foreign-currency buys.
+    # Accounts hold cash in one currency in this app; flag net foreign-currency buys (and,
+    # when there's a fee schedule, net sales converted back too).
+    conversions = _fx_conversions(p, trades)
     for a in p.accounts:
         net: dict[str, float] = {}
         for t in trades:
             if t.account_id == a.id and t.currency != a.currency:
                 net[t.currency] = net.get(t.currency, 0.0) + (1 if t.action == "BUY" else -1) * t.quantity * t.price_native
         for ccy, amt in net.items():
+            fee, pct = fx_fee(conversions.get((a.id, ccy), 0.0), p.fx_tiers)
+            cost = (f" Conversion fee about {fmt_money(fee, None, p.base_currency, 0)} ({pct:g}%)." if fee >= 1
+                    else " No conversion fee at this size." if p.fx_tiers else "")
             if amt > 1:
                 notes.append(f"{a.name}: convert about {fmt_money(amt, ccy, p.base_currency)} from {a.currency} before buying "
-                             "(planned at spot rate).")
+                             f"(planned at spot rate).{cost}")
+            elif amt < -1 and p.fx_tiers:
+                notes.append(f"{a.name}: the sales leave about {fmt_money(-amt, ccy, p.base_currency)} to convert back to "
+                             f"{a.currency}.{cost}")
 
     if p.groups:
         notes += _group_notes(p, acc, sec, pairs, trades, shares, total, cash_left, after, target_val, band, dust,
@@ -1230,7 +1303,10 @@ def _buy_candidates(p: Problem, acc, sec, held) -> set:
             rank = (-1, 0, 0.0, 0.0, s_id)
         else:
             # This account's replacement beats other new candidates of its class at the same level.
-            rank = (lvl, 0 if (a_id, s_id) in replacing else 1, -held_elsewhere.get(s_id, 0.0), sec[s_id].price, s_id)
+            # With conversion fees, one in the account's own currency comes first.
+            foreign = 1 if p.fx_tiers and sec[s_id].currency != acc[a_id].currency else 0
+            rank = (lvl, 0 if (a_id, s_id) in replacing else 1, foreign, -held_elsewhere.get(s_id, 0.0),
+                    sec[s_id].price, s_id)
         if key not in best or rank < best[key]:
             best[key] = rank
     out |= {(a_id, rank[-1]) for (a_id, _), rank in best.items()}
