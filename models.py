@@ -101,6 +101,18 @@ class Portfolio(db.Model):
     # Withdrawals don't sell equities more than this % (relative to their target) below target.
     equity_floor_pct = db.Column(db.Float, default=10.0)
 
+    # Person and tax profile (strategy advisor, Phase 0). One person per portfolio; a spouse
+    # has their own portfolio, linked below as the household.
+    birth_year = db.Column(db.Integer)
+    province = db.Column(db.String(2), default='ON')
+    employment_income = db.Column(db.Float)       # yearly, until the retirement date
+    pension_income = db.Column(db.Float)          # defined-benefit pension, yearly, once it starts
+    cpp_start_age = db.Column(db.Integer)
+    cpp_income = db.Column(db.Float)              # yearly estimate at that start age, today's dollars
+    oas_start_age = db.Column(db.Integer)
+    # The spouse's portfolio, for a household view (set both ways). Plain id: no FK cycle.
+    household_portfolio_id = db.Column(db.Integer, nullable=True)
+
     @property
     def fx_tiers(self) -> list:
         import json
@@ -124,6 +136,7 @@ class Portfolio(db.Model):
     allocation_groups = db.relationship('AllocationGroup', back_populates='portfolio', lazy=True,
                                         cascade='all, delete-orphan')
     plan_overrides = db.relationship('PlanOverride', lazy=True, cascade='all, delete-orphan')
+    tax_years = db.relationship('TaxYear', lazy=True, cascade='all, delete-orphan', order_by='TaxYear.year')
 
     def __repr__(self):
         return f'<Portfolio {self.id} {self.name}>'
@@ -722,3 +735,22 @@ class SecurityPreference(db.Model):
     security = db.relationship('Security', back_populates='preferences')
     user = db.relationship('User', back_populates='security_preferences')
     portfolio = db.relationship('Portfolio', back_populates='security_preferences')
+
+
+class TaxYear(db.Model):
+    """What the app can't see for one tax year: income outside this portfolio, gains realised
+    elsewhere, losses carried forward and contribution room. All in dollars (CAD)."""
+    __tablename__ = 'tax_years'
+    __table_args__ = (db.UniqueConstraint('portfolio_id', 'year', name='uq_tax_year'),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    portfolio_id = db.Column(db.Integer, db.ForeignKey('portfolios.id'), nullable=False, index=True)
+    year = db.Column(db.Integer, nullable=False)
+    # Taxable income this year apart from capital gains (employment, pensions, CPP/OAS, RRSP/RRIF
+    # withdrawals, interest, dividends). Empty = estimated from the person's profile.
+    other_income = db.Column(db.Float)
+    outside_gains = db.Column(db.Float)        # net capital gains realised outside this app this year
+    loss_carryforward = db.Column(db.Float)    # net capital losses from earlier years (notice of assessment)
+    rrsp_room = db.Column(db.Float)
+    tfsa_room = db.Column(db.Float)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

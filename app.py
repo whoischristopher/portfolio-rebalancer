@@ -34,7 +34,7 @@ from models import User, Portfolio, Account, Holding, Security, BOOK_VALUE_STALE
 from models import (BUY_OPEN, BUY_STATUSES, AllocationGroup, AllocationGroupMember, ClassAccountPreference,
                     GroupAccountPreference, PlanOverride, Withdrawal)
 from models import SecurityAllocation
-from models import Target, AssetClass, ExchangeRate, RebalanceTransaction, PendingRedemption
+from models import Target, AssetClass, ExchangeRate, RebalanceTransaction, PendingRedemption, TaxYear
 import migrations
 from auth import auth_bp, init_oauth
 from services.fx import get_exchange_rates
@@ -46,6 +46,8 @@ from services.prices import (
 )
 from rebalancer import generate_plan
 from services.spending import summary as spending_summary
+from services import profile as tax_profile
+from services import tax as tax_rules
 from services.db_guard import check_database_present
 from services.money import fmt_money
 from services.entry import (
@@ -244,7 +246,21 @@ def dashboard():
         band=P.balanced_threshold if P.balanced_threshold is not None else 0.5,
         plan=_plan_summary(),
         spending=_spending_with_holdings(P, exchange_rates),
+        tax=tax_profile.summary(P, app_gains_in(P, date.today().year)),
     )
+
+
+def app_gains_in(P, year):
+    """Net capital gains realised in `year` by trades and redemptions recorded in this app
+    (taxable accounts only; base currency)."""
+    total = 0.0
+    for t in RebalanceTransaction.query.filter(RebalanceTransaction.portfolio_id == P.id,
+                                               RebalanceTransaction.executed.is_(True),
+                                               RebalanceTransaction.realized_gain.isnot(None)):
+        day = t.trade_date or (t.executed_at.date() if t.executed_at else None)
+        if day is not None and day.year == year:
+            total += t.realized_gain
+    return total
 
 
 def _spending_with_holdings(P, fx):
@@ -1943,7 +1959,84 @@ def settings():
                            manual_price_max_days=max_age_days(P), groups=_group_summaries(P),
                            class_orders=_class_order_summaries(P), buying_order_notice=_buying_order_notice(P),
                            fx_rows=(P.fx_tiers + [('', '')] * FX_TIER_ROWS)[:max(FX_TIER_ROWS, len(P.fx_tiers))],
-                           spending=spending_summary(P))
+                           spending=spending_summary(P), provinces=sorted(tax_rules.PROVINCE_NAMES.items(), key=lambda kv: kv[1]),
+                           tax_year=tax_profile.tax_year(P, date.today().year), this_year=date.today().year,
+                           tax_supported=tax_rules.supported(P.province or tax_rules.DEFAULT_PROVINCE))
+
+
+def _num_field(f, key, label, lo, hi, integer=False):
+    """A number typed in a form (commas, $ and % allowed), checked against [lo, hi]; '' = None."""
+    raw = (f.get(key) or '').strip().replace(',', '').replace('$', '').rstrip('%').strip()
+    if not raw:
+        return None
+    try:
+        v = float(raw)
+    except ValueError:
+        raise ValueError(f'{label} must be a number.')
+    if not lo <= v <= hi:
+        raise ValueError(f'{label} must be between {lo:,g} and {hi:,g}.')
+    return int(round(v)) if integer else v
+
+
+@app.route('/settings/profile', methods=['POST'])
+@login_required
+def update_profile():
+    """Person and tax profile: birth year, province, income sources, the household link, and
+    this year's figures the app can't see (other income, outside gains, losses carried
+    forward, contribution room)."""
+    P = current_portfolio()
+    f = request.form
+    year = date.today().year
+    try:
+        province = (f.get('province') or tax_rules.DEFAULT_PROVINCE).upper()
+        if province not in tax_rules.PROVINCE_NAMES:
+            raise ValueError('Choose a province or territory.')
+        person = dict(
+            birth_year=_num_field(f, 'birth_year', 'Birth year', 1900, year, integer=True),
+            province=province,
+            employment_income=_num_field(f, 'employment_income', 'Employment income', 0, 1e8),
+            pension_income=_num_field(f, 'pension_income', 'Pension', 0, 1e8),
+            cpp_start_age=_num_field(f, 'cpp_start_age', 'CPP start age', 60, 70, integer=True),
+            cpp_income=_num_field(f, 'cpp_income', 'CPP amount', 0, 1e6),
+            oas_start_age=_num_field(f, 'oas_start_age', 'OAS start age', 65, 70, integer=True),
+        )
+        figures = dict(
+            other_income=_num_field(f, 'other_income', 'Other income this year', 0, 1e9),
+            outside_gains=_num_field(f, 'outside_gains', 'Gains outside the app', -1e9, 1e9),
+            loss_carryforward=_num_field(f, 'loss_carryforward', 'Losses carried forward', 0, 1e9),
+            rrsp_room=_num_field(f, 'rrsp_room', 'RRSP room', 0, 1e8),
+            tfsa_room=_num_field(f, 'tfsa_room', 'TFSA room', 0, 1e8),
+        )
+        raw = (f.get('household_portfolio_id') or '').strip()
+        spouse = None
+        if raw:
+            spouse = Portfolio.query.filter_by(id=int(raw) if raw.isdigit() else -1, user_id=current_user.id).first()
+            if spouse is None or spouse.id == P.id:
+                raise ValueError('Choose one of your other portfolios as the household link.')
+    except ValueError as exc:
+        flash(str(exc), 'error')
+        return redirect(url_for('settings', _anchor='profile'))
+    for k, v in person.items():
+        setattr(P, k, v)
+    # The household link goes both ways; unhook whatever either side pointed at before.
+    if P.household_portfolio_id != (spouse.id if spouse else None):
+        Portfolio.query.filter(Portfolio.user_id == current_user.id,
+                               Portfolio.household_portfolio_id == P.id).update({'household_portfolio_id': None})
+        if spouse is not None:
+            Portfolio.query.filter(Portfolio.user_id == current_user.id,
+                                   Portfolio.household_portfolio_id == spouse.id).update({'household_portfolio_id': None})
+            spouse.household_portfolio_id = P.id
+        P.household_portfolio_id = spouse.id if spouse else None
+    ty = tax_profile.tax_year(P, year)
+    if any(v is not None for v in figures.values()) or ty is not None:
+        if ty is None:
+            ty = TaxYear(portfolio_id=P.id, year=year)
+            db.session.add(ty)
+        for k, v in figures.items():
+            setattr(ty, k, v)
+    db.session.commit()
+    flash('Person and tax profile saved.', 'success')
+    return redirect(url_for('settings', _anchor='profile'))
 
 
 @app.route('/settings/spending', methods=['POST'])
@@ -2367,6 +2460,7 @@ def delete_portfolio(portfolio_id):
     RebalanceTransaction.query.filter_by(portfolio_id=p.id).delete()
     PendingRedemption.query.filter_by(portfolio_id=p.id).delete()
     Portfolio.query.filter_by(sl_link_portfolio_id=p.id).update({'sl_link_portfolio_id': None})
+    Portfolio.query.filter_by(household_portfolio_id=p.id).update({'household_portfolio_id': None})
     db.session.delete(p)
     db.session.commit()
     if session.get('portfolio_id') == portfolio_id:

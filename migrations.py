@@ -77,6 +77,15 @@ ADDED_COLUMNS = [
     # Earmarked redemption proceeds
     ('pending_redemptions', 'reinvest', 'BOOLEAN DEFAULT TRUE'),
     ('rebalance_transactions', 'awaiting_redemption', 'BOOLEAN DEFAULT FALSE'),
+    # Person and tax profile (strategy advisor, Phase 0)
+    ('portfolios', 'birth_year', 'INTEGER'),
+    ('portfolios', 'province', "VARCHAR(2) DEFAULT 'ON'"),
+    ('portfolios', 'employment_income', 'FLOAT'),
+    ('portfolios', 'pension_income', 'FLOAT'),
+    ('portfolios', 'cpp_start_age', 'INTEGER'),
+    ('portfolios', 'cpp_income', 'FLOAT'),
+    ('portfolios', 'oas_start_age', 'INTEGER'),
+    ('portfolios', 'household_portfolio_id', 'INTEGER'),
 ]
 
 # Tables scoped to a portfolio. Those with a user_id column are backfilled from it.
