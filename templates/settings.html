@@ -223,8 +223,8 @@
 <div class="card" id="spending">
     <h2>Spending tiers</h2>
     <p class="card-sub" style="margin-bottom: 1rem;">Optional, for drawing on this portfolio. <strong>T1</strong> is cash you keep outside the portfolio: the app shows the target only.
-        <strong>T2</strong> is a short-term class in a group (e.g. Bonds) with a minimum in years of spending, set on the group page.
-        <strong>T3</strong> is the rest of the group. Leave the spending need empty to turn this off.</p>
+        <strong>T2</strong> is the securities you tag <em>Short-term</em> on the Securities page (e.g. ZSDB), kept at a minimum in years of spending.
+        <strong>T3</strong> is the rest of their group (e.g. Bonds). Leave the spending need empty to turn this off.</p>
     <form method="POST" action="{{ url_for('update_spending') }}">
         <div class="form-row" style="display: flex; flex-wrap: wrap; gap: 1rem;">
             <div class="form-group"><label for="spending_need">Yearly spending need ({{ portfolio.base_currency }})</label>
@@ -241,6 +241,8 @@
                 <input type="text" inputmode="decimal" class="pct-input" id="tiers_lead_years" name="tiers_lead_years" value="{{ '%g'|format(portfolio.tiers_lead_years or 0) }}"></div>
             <div class="form-group"><label for="external_cash_years">T1 external cash (years of spending)</label>
                 <input type="text" inputmode="decimal" class="pct-input" id="external_cash_years" name="external_cash_years" value="{{ '%g'|format(portfolio.external_cash_years) if portfolio.external_cash_years else '' }}"></div>
+            <div class="form-group"><label for="short_term_years">T2 short-term (years of spending)</label>
+                <input type="text" inputmode="decimal" class="pct-input" id="short_term_years" name="short_term_years" value="{{ '%g'|format(portfolio.short_term_years) if portfolio.short_term_years else '' }}"></div>
         </div>
         <button type="submit" class="btn btn-primary btn-sm">Save spending tiers</button>
     </form>
@@ -248,7 +250,9 @@
     <ul class="small" style="margin-top: 1rem;">
         <li>Spending need today: <strong>{{ spending.need|money(none, 0) }}</strong> a year{% if spending.as_of %} ({{ portfolio.spending_need|money(none, 0) }} as of {{ spending.as_of }}, +{{ '%g'|format(spending.index_pct) }}%/yr){% endif %}.</li>
         {% if spending.external_target %}<li>T1 external cash target: <strong>{{ spending.external_target|money(none, 0) }}</strong> ({{ '%g'|format(spending.external_years) }} years). Kept outside the portfolio; the app doesn't track it.</li>{% endif %}
-        {% for f in spending.floors %}<li>T2 {{ f.name }} ({{ f.group }}): at least {{ '%g'|format(f.years) }} years = <strong>{{ f.amount|money(none, 0) }}</strong>.</li>{% else %}<li>No class has a minimum in years yet: set one on a group's page (e.g. a short-term bond class).</li>{% endfor %}
+        {% if spending.t2_minimum %}<li>T2 short-term: at least {{ '%g'|format(spending.t2_years) }} years = <strong>{{ spending.t2_minimum|money(none, 0) }}</strong>{% if spending.t2_tickers %} in {{ spending.t2_tickers|join(', ') }} ({{ spending.t2_group }}){% endif %}.</li>{% endif %}
+        {% if not spending.t2_tickers %}<li>No security is tagged short-term yet: tick <em>Short-term (T2)</em> when editing one on the Securities page.</li>{% endif %}
+        {% for p in spending.problems %}<li style="color: var(--danger);">{{ p }}</li>{% endfor %}
         <li>{% if spending.active %}T2 minimums are active.{% else %}T2 minimums apply from {{ spending.starts }}.{% endif %}
             {% if spending.withdrawals %}The Rebalance page offers a withdrawal to top up external cash.{% elif spending.retirement_date %}The Rebalance page offers withdrawals from {{ spending.retirement_date }}.{% endif %}</li>
     </ul>
