@@ -172,6 +172,11 @@ Securities and Targets can be edited on their own pages.
   like a trading cost: it prefers a security in the account's own currency when the two are otherwise equal, and it
   pays the fee from the account's cash. The aim-for-target resizing adds no fees. The plan notes give the amount to
   convert and the fee. Leave it empty to plan at the spot rate with no fee, as before.
+- **Cash in both currencies:** each account has a cash balance in its own currency and one in the other (USD for a
+  CAD account), as brokers keep them (Holdings page, next to each account). With a fee schedule, a buy spends cash in
+  its own currency first and only the shortfall is converted and charged; sale proceeds stay in the currency they came
+  in, and are converted back only when the account's other buys need them. Without a fee schedule the two are
+  planned as one pot, as before.
 
 ## Asset class groups
 Optional (Settings → *Asset class groups*). A group gives several asset classes **one target** and leaves the split to
@@ -294,7 +299,8 @@ The fields come pre-filled with the plan's numbers, so a trade that went exactly
   of Canada daily rate for the trade date (the last one published before it on weekends and holidays), which the CRA
   accepts. You can enter your own instead. It's stored on the trade and used for the realised gain; book value stays
   in the security's currency. If no rate can be found, the spot rate is used and you're told.
-- Cash still moves at the spot rate, since the brokerage's own conversion isn't known here.
+- Cash moves in the security's currency: a USD sale adds to the account's USD cash, a USD buy spends it first. Only
+  what has to be converted moves at the spot rate, since the brokerage's own conversion isn't known here.
 - After each trade, the rest of the plan is re-planned from the actual cash and holdings, so the last buy in each
   account is re-sized for you. If a buy cost slightly more than the cash recorded here (up to $1 or 0.5%), the cash is
   set to 0; a bigger gap means the cash balance is wrong, so you're asked to fix it on the Holdings page first.

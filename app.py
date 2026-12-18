@@ -202,7 +202,7 @@ def setup_status(P):
         {'key': 'accounts', 'label': 'Add your accounts', 'done': bool(accounts),
          'detail': f'{len(accounts)} account{"s" if len(accounts) != 1 else ""}'},
         {'key': 'holdings', 'label': 'Enter holdings and cash', 'done': bool(holdings) or
-         any((a.cash_balance or 0) > 0 for a in accounts),
+         any((a.cash_balance or 0) > 0 or (a.cash_alt or 0) > 0 for a in accounts),
          'detail': f'{len(holdings)} holding{"s" if len(holdings) != 1 else ""}'},
         {'key': 'prices', 'label': 'Price every security', 'done': bool(holdings) and not unpriced,
          'detail': ('Missing: ' + ', '.join(unpriced[:6])) if unpriced else 'All priced'},
@@ -347,9 +347,18 @@ def delete_account(account_id):
 @login_required
 def update_cash_balance(account_id):
     account = _get(Account, account_id)
-    cash_balance = request.form.get('cash_balance')
-    if cash_balance:
-        account.cash_balance = float(cash_balance)
+    try:
+        cash = parse_amount(request.form.get('cash_balance'), 'Cash balance')
+        alt = parse_amount(request.form.get('cash_alt'), f'{account.alt_currency} cash') \
+            if 'cash_alt' in request.form else None
+    except EntryError as exc:
+        flash(str(exc), 'error')
+        return redirect(url_for('holdings'))
+    if cash is not None or alt is not None:
+        if cash is not None:
+            account.cash_balance = cash
+        if alt is not None:
+            account.cash_alt = alt
         db.session.commit()
         flash(f'Updated cash balance for {account.name}', 'success')
     return redirect(url_for('holdings'))
@@ -1608,11 +1617,11 @@ def withdrawal_done():
     account = _get(Account, w['account_id'])
     base = P.base_currency or 'CAD'
     amount = convert_to_base(w['amount'], base, account.currency or base, get_exchange_rates(P))
-    if (account.cash_balance or 0.0) < amount - 0.01:
-        flash(f'{account.name} has {fmt_money(account.cash_balance or 0.0, account.currency or base, base, 0)} of cash, '
-              f'less than the withdrawal. Record the sales in that account first.', 'error')
+    if account.cash_in_base(account.currency or base, get_exchange_rates(P)) < amount - 0.01:
+        flash(f'{account.name} has {fmt_money(account.cash_in_base(account.currency or base, get_exchange_rates(P)), account.currency or base, base, 0)} '
+              f'of cash, less than the withdrawal. Record the sales in that account first.', 'error')
         return redirect(url_for('rebalance', _anchor='withdrawal'))
-    account.cash_balance = (account.cash_balance or 0.0) - amount
+    account.spend_cash(amount, account.currency or base, get_exchange_rates(P))
     P.planned_withdrawal = None
     db.session.commit()
     _regenerate_after_change(f'Withdrawal recorded: {account.name} cash reduced by '
@@ -1709,8 +1718,7 @@ def receive_redemption(redemption_id):
     holding.quantity -= r.quantity
     if holding.quantity <= 1e-9:
         db.session.delete(holding)
-    account.cash_balance = (account.cash_balance or 0) + convert_to_base(
-        proceeds, sec.currency, account.currency or base, fx)
+    account.add_cash(proceeds, sec.currency, fx)
     # Keep a record like any other sale (also feeds the superficial-loss check).
     db.session.add(RebalanceTransaction(
         user_id=current_user.id, portfolio_id=P.id, account_id=account.id, security_id=sec.id, action='SELL',
@@ -1850,11 +1858,11 @@ def execute_rebalance_transaction(transaction_id):
             holding.quantity -= qty
             if holding.quantity <= 1e-9:
                 db.session.delete(holding)
-            account.cash_balance = (account.cash_balance or 0) + convert_to_base(net, sec_ccy, acct_ccy, fx)
+            account.add_cash(net, sec_ccy, fx)
         else:  # BUY
             cost = gross + commission
             cost_acct = convert_to_base(cost, sec_ccy, acct_ccy, fx)
-            cash = account.cash_balance or 0
+            cash = account.cash_in_base(acct_ccy, fx)          # both currencies, in the account's own
             short = cost_acct - cash
             if short > 0.01:
                 # The broker filled it, so the app's cash figure was a little off (fill price
@@ -1881,7 +1889,9 @@ def execute_rebalance_transaction(transaction_id):
                     book_value=cost if taxable else None,
                     book_value_as_of=trade_date if taxable else None,
                 ))
-            account.cash_balance = max(0.0, cash - cost_acct) if short > 0.01 else cash - cost_acct
+            # From the security's currency first; the rest converted from the other at spot.
+            # A small gap left (see above) just leaves both at 0.
+            account.spend_cash(cost, sec_ccy, fx)
         txn.executed = True
         txn.executed_at = datetime.utcnow()
         if txn.action == 'BUY':                  # an override's buy, once placed, is used up

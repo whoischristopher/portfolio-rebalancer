@@ -21,10 +21,7 @@ def calculate_portfolio_allocation(portfolio, exchange_rates: dict):
 
     for account in portfolio.accounts:
         # Cash contribution
-        cash = account.cash_balance or 0.0
-        cash_base = convert_to_base(
-            cash, account.currency, portfolio.base_currency, exchange_rates
-        )
+        cash_base = account.cash_in_base(portfolio.base_currency, exchange_rates)
         total_value += cash_base
 
         # Holdings contribution

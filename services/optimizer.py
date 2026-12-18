@@ -104,6 +104,9 @@ class AccountIn:
     # Part of `cash` that hasn't arrived yet: expected proceeds of a pending redemption. The
     # solve treats it as cash like any other; rebalancer.py marks the buys it pays for.
     awaiting: float = 0.0
+    # Part of `cash` held in another currency than the account's: {currency: base $}. Buys in
+    # that currency spend it before anything is converted (and charged the fee).
+    foreign_cash: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -373,15 +376,40 @@ def fx_fee(amount: float, tiers) -> tuple[float, float]:
 
 
 def _fx_conversions(p, trades) -> dict:
-    """{(account_id, currency): net base $ of that currency bought (+) or sold (−)} for trades
-    in a currency other than the account's."""
-    acc_ccy = {a.id: a.currency for a in p.accounts}
-    out: dict[tuple, float] = {}
+    """{(account_id, currency): base $ to convert into that currency (+) or out of it (−)}.
+    Cash already held in the currency is spent first. With a fee schedule, what's left of it
+    stays there unless the account's own currency is short; without one, net sales are
+    converted back (the old behaviour: one cash balance per account)."""
+    acc = {a.id: a for a in p.accounts}
+    net: dict[tuple, float] = {}
+    home_net: dict[int, float] = {}
     for t in trades:
-        if t.currency != acc_ccy.get(t.account_id):
-            key = (t.account_id, t.currency)
-            out[key] = out.get(key, 0.0) + (1 if t.action == "BUY" else -1) * t.amount_base
-    return out
+        a = acc.get(t.account_id)
+        if a is None:
+            continue
+        sign = 1 if t.action == "BUY" else -1
+        if t.currency != a.currency:
+            net[(a.id, t.currency)] = net.get((a.id, t.currency), 0.0) + sign * t.amount_base
+        else:
+            home_net[a.id] = home_net.get(a.id, 0.0) + sign * t.amount_base
+    for a in p.accounts:                  # foreign cash alone may fund home buys
+        for c, v in a.foreign_cash.items():
+            if c != a.currency and v > 0:
+                net.setdefault((a.id, c), 0.0)
+    out: dict[tuple, float] = {}
+    for (a_id, ccy), n in net.items():
+        a = acc[a_id]
+        have = a.foreign_cash.get(ccy, 0.0)
+        if n > have:
+            out[(a_id, ccy)] = n - have
+        elif p.fx_tiers:
+            home_cash = a.cash - sum(v for c, v in a.foreign_cash.items() if c != a.currency)
+            short = home_net.get(a_id, 0.0) - home_cash
+            if short > 0:
+                out[(a_id, ccy)] = -min(short, have - n)
+        elif n < 0:
+            out[(a_id, ccy)] = n
+    return {k: v for k, v in out.items() if abs(v) > 1e-6}
 
 
 def solve(p: Problem) -> Result:
@@ -682,12 +710,18 @@ def _solve(p: Problem, relocate: dict | None = None) -> Result:
 
     # Currency conversion fees: per account and foreign currency, the net amount converted
     # (either way) falls in exactly one tier, whose rate applies to all of it.
+    # Cash in that currency (AccountIn.foreign_cash) is spent first; only what's missing is
+    # converted, and sale proceeds may stay in the currency they came in.
     fx_fee_vars: dict[int, dict] = {}                 # account_id -> {segment var: rate}
+    fx_legs: dict[int, set] = {}                      # account_id -> ids of the trade vars in its foreign rows
+    fx_home: dict[int, dict] = {}                     # account_id -> {conversion var: ±1} for its home-cash row
     if p.fx_tiers:
         for a in p.accounts:
-            for ccy in sorted({i["sec"].currency for i in pairs if i["acct"].id == a.id} - {a.currency}):
+            fc = {c: v for c, v in a.foreign_cash.items() if c != a.currency and v > 0}
+            for ccy in sorted(({i["sec"].currency for i in pairs if i["acct"].id == a.id} | set(fc)) - {a.currency}):
                 legs = [i for i in pairs if i["acct"].id == a.id and i["sec"].currency == ccy]
-                cap = sum((V.ub[i["b"]] + V.ub[i["s"]]) * i["sec"].price for i in legs)
+                cap = sum((V.ub[i["b"]] + V.ub[i["s"]]) * i["sec"].price for i in legs) + fc.get(ccy, 0.0) \
+                    + (max(a.cash, 0.0) if fc.get(ccy) else 0.0)
                 if not math.isfinite(cap) or cap <= 0:
                     continue
                 up, down = V.add(0, cap), V.add(0, cap)
@@ -695,7 +729,9 @@ def _solve(p: Problem, relocate: dict | None = None) -> Result:
                 for i in legs:
                     net[i["b"]] = i["sec"].price
                     net[i["s"]] = -i["sec"].price
-                row(net, 0, 0)
+                    fx_legs.setdefault(a.id, set()).update((i["b"], i["s"]))
+                row(net, -np.inf, fc.get(ccy, 0.0))               # this currency's cash stays ≥ 0
+                fx_home.setdefault(a.id, {}).update({up: 1, down: -1})
                 segs, picks = {up: -1, down: -1}, {}
                 for n, (lo_t, rate) in enumerate(p.fx_tiers):
                     if lo_t > cap:
@@ -711,18 +747,23 @@ def _solve(p: Problem, relocate: dict | None = None) -> Result:
                 row(segs, 0, 0)                                   # the tiers add up to what's converted
                 row(picks, -np.inf, 1)                            # … and only one of them is used
 
-    for a in p.accounts:  # cash feasibility per account
+    for a in p.accounts:  # cash feasibility per account (its own currency, with a fee schedule)
         coefs = dict(fx_fee_vars.get(a.id, {}))
+        coefs.update(fx_home.get(a.id, {}))
+        foreign = fx_legs.get(a.id, set())
         for i in pairs:
             if i["acct"].id != a.id:
                 continue
             pr = i["sec"].price
-            coefs[i["b"]] = pr
-            coefs[i["s"]] = -pr
+            if i["b"] not in foreign:
+                coefs[i["b"]] = pr
+                coefs[i["s"]] = -pr
             coefs[i["yb"]] = p.trade_cost
             coefs[i["ys"]] = p.trade_cost
         if coefs:
-            row(coefs, -np.inf, a.cash)
+            home_cash = a.cash - (sum(v for c, v in a.foreign_cash.items() if c != a.currency)
+                                  if a.id in fx_home else 0.0)
+            row(coefs, -np.inf, home_cash)
 
     for k, cv in cls_vars.items():  # drift definition per asset class
         coefs = {cv["oo"]: -1, cv["uo"]: 1, **{v: -1 for v in cv["oi"]}, **{v: 1 for v in cv["ui"]}}
@@ -915,20 +956,28 @@ def _solve(p: Problem, relocate: dict | None = None) -> Result:
     # when there's a fee schedule, net sales converted back too).
     conversions = _fx_conversions(p, trades)
     for a in p.accounts:
-        net: dict[str, float] = {}
+        rate: dict[str, float] = {}       # native per base $, from this plan's trades
         for t in trades:
-            if t.account_id == a.id and t.currency != a.currency:
-                net[t.currency] = net.get(t.currency, 0.0) + (1 if t.action == "BUY" else -1) * t.quantity * t.price_native
-        for ccy, amt in net.items():
-            fee, pct = fx_fee(conversions.get((a.id, ccy), 0.0), p.fx_tiers)
+            if t.account_id == a.id and t.currency != a.currency and t.amount_base > 0:
+                rate[t.currency] = t.quantity * t.price_native / t.amount_base
+        for (a_id, ccy), amt in sorted(conversions.items()):
+            if a_id != a.id:
+                continue
+            fee, pct = fx_fee(amt, p.fx_tiers)
             cost = (f" Conversion fee about {fmt_money(fee, None, p.base_currency, 0)} ({pct:g}%)." if fee >= 1
                     else " No conversion fee at this size." if p.fx_tiers else "")
+            held = a.foreign_cash.get(ccy, 0.0)
+            native = (lambda v: fmt_money(v * rate[ccy], ccy, p.base_currency)) if ccy in rate else \
+                (lambda v: fmt_money(v, None, p.base_currency))
             if amt > 1:
-                notes.append(f"{a.name}: convert about {fmt_money(amt, ccy, p.base_currency)} from {a.currency} before buying "
-                             f"(planned at spot rate).{cost}")
-            elif amt < -1 and p.fx_tiers:
-                notes.append(f"{a.name}: the sales leave about {fmt_money(-amt, ccy, p.base_currency)} to convert back to "
-                             f"{a.currency}.{cost}")
+                notes.append(f"{a.name}: convert about {native(amt)} from {a.currency} before buying (planned at spot "
+                             f"rate){f', after spending the {ccy} cash already there' if held > 1 else ''}.{cost}")
+            elif amt < -1 and (p.fx_tiers or held <= 1):
+                what = "the sales leave about" if held <= 1 else "convert about"
+                notes.append(f"{a.name}: {what} {native(-amt)} to convert back to {a.currency}.{cost}"
+                             if held <= 1 else
+                             f"{a.name}: convert about {native(-amt)} of its {ccy} cash to {a.currency} for the "
+                             f"{a.currency} buys.{cost}")
 
     group_buys: list = []
     if p.groups:
