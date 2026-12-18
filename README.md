@@ -204,6 +204,15 @@ All percentages are of the whole portfolio, cash included.
 - **The reverse also holds:** a class that isn't over its band isn't sold to make room for the group while the group can be
   bought with cash somewhere.
 - Small leftovers stay in cash when they aren't worth another position, and the plan notes say why.
+- **Review step.** When a plan buys into a group, the Rebalance page lists each group buy (account, security, amount,
+  reason) and asks you to **Confirm split** before any trade can be recorded. On any line you can override the
+  security, for the whole group buy in that account or a set amount (the rest follows the buying order); the plan is
+  recalculated and asks again. An override that breaks a limit (class or security maximum, maximum per broker account,
+  not on the buying order) is allowed but flagged. Overrides last through the re-plans after each recorded trade, are
+  used up when that buy is recorded, and are cleared by *Generate*.
+- **Trim offer.** A class past its maximum that new money can't bring back is offered a trim: *Include the trim* sells
+  the excess in registered accounts (or non-registered holdings at a loss) and rebuys elsewhere in the group. Nothing
+  is trimmed unless you accept.
 - A class can be in one group only, the target must be between the sum of the minimums and the sum of the maximums, and
   all targets (groups included) must total 100% before a plan is made.
 

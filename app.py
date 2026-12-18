@@ -31,7 +31,8 @@ app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 db.init_app(app)
 
 from models import User, Portfolio, Account, Holding, Security, BOOK_VALUE_STALE_DAYS
-from models import BUY_OPEN, BUY_STATUSES, AllocationGroup, AllocationGroupMember, ClassAccountPreference, GroupAccountPreference
+from models import (BUY_OPEN, BUY_STATUSES, AllocationGroup, AllocationGroupMember, ClassAccountPreference,
+                    GroupAccountPreference, PlanOverride)
 from models import SecurityAllocation
 from models import Target, AssetClass, ExchangeRate, RebalanceTransaction, PendingRedemption
 import migrations
@@ -311,6 +312,7 @@ def delete_account(account_id):
     PendingRedemption.query.filter_by(account_id=account.id).delete()
     from models import SecurityReplacement
     SecurityReplacement.query.filter_by(account_id=account.id).delete()
+    PlanOverride.query.filter_by(account_id=account.id).delete()
     db.session.delete(account)
     db.session.commit()
     flash(f'Account "{account.name}" deleted successfully', 'success')
@@ -1244,6 +1246,7 @@ def delete_security(security_id):
     SecurityReplacement.query.filter_by(replacement_id=s.id).update({'replacement_id': None})
     RebalanceTransaction.query.filter_by(security_id=s.id, executed=False).delete()
     PendingRedemption.query.filter_by(security_id=s.id).delete()
+    PlanOverride.query.filter_by(security_id=s.id).delete()
     db.session.delete(s)
     db.session.commit()
     flash(f'Deleted {s.ticker}.', 'success')
@@ -1350,6 +1353,11 @@ def rebalance():
         balanced_threshold=P.balanced_threshold,
         exec_ctx=exec_ctx,
         plan=_plan_summary(),
+        plan_overrides=PlanOverride.query.filter_by(portfolio_id=P.id).all(),
+        plan_groups=groups_of(P),
+        group_securities={g.id: sorted((s for s in _p_securities() if not s.is_hybrid and s.asset_class_id in
+                                        {m.asset_class_id for m in g.members}), key=lambda s: s.ticker)
+                          for g in groups_of(P)},
         pending_redemptions=PendingRedemption.query.filter_by(
             portfolio_id=P.id, status='pending').order_by(PendingRedemption.requested_on).all(),
         today=datetime.utcnow().date(),
@@ -1376,10 +1384,14 @@ def _plan_summary():
         return None
 
 
-def _regenerate_plan(override=None, loss_switch=False):
-    """Run the optimiser and remember the summary (and any taxable-sell / loss-switch opt-in)."""
+def _regenerate_plan(override=None, loss_switch=False, trim=False, keep_review=False):
+    """Run the optimiser and remember the summary (and any taxable-sell / loss-switch / trim
+    opt-in). keep_review: a re-plan of the same plan (after a recorded trade, an override …)
+    keeps the review step's confirmation."""
     P = current_portfolio()
-    txns, summary = generate_plan(P, taxable_override=override, loss_switch=loss_switch)
+    confirmed = bool((_plan_summary() or {}).get('review_confirmed')) if keep_review else False
+    txns, summary = generate_plan(P, taxable_override=override, loss_switch=loss_switch, trim=trim)
+    summary['review_confirmed'] = confirmed
     old = due_items(P)
     if old:
         summary['notes'].insert(0, f'Planned on figures not checked in the last {max_age_days(P)} days: '
@@ -1401,6 +1413,10 @@ def generate_rebalance():
     override = request.form.get('taxable') if request.form.get('taxable') in ('allow', 'never') else None
     # '1' comes from the "include the loss switches" button on the loss-switch offer
     loss_switch = request.form.get('loss_switch') == '1'
+    # Trim offer: '1' accepts, '0' declines; otherwise an adjustment keeps what's on screen
+    fresh = request.form.get('fresh') == '1'
+    trim = (request.form.get('trim') == '1' if request.form.get('trim') in ('0', '1')
+            else not fresh and bool((_plan_summary() or {}).get('trim_accepted')))
     # Share counts and cash use come straight from prices, so don't plan on stale ones.
     if prices_stale(current_user):
         try:
@@ -1417,13 +1433,86 @@ def generate_rebalance():
             flash(f'Before planning, check {n} price{"s" if n != 1 else ""} that nothing updates automatically.', 'info')
             return redirect(url_for('rebalance', taxable=override, loss_switch='1' if loss_switch else None,
                                     _anchor='price-review'))
+    if fresh:                                    # a new plan starts without the last one's overrides
+        n = PlanOverride.query.filter_by(portfolio_id=P.id).delete()
+        db.session.commit()
+        if n:
+            flash(f'Your {n} override{"s" if n != 1 else ""} from the last plan {"were" if n != 1 else "was"} cleared.',
+                  'info')
     try:
-        txns = _regenerate_plan(override, loss_switch=loss_switch)
+        txns = _regenerate_plan(override, loss_switch=loss_switch, trim=trim)
         flash(f'Generated {len(txns)} rebalance transactions', 'success')
     except Exception as exc:
         log.exception('Error generating rebalance plan')
         flash(f'Error generating rebalance plan: {exc}', 'error')
     return redirect(url_for('rebalance'))
+
+
+@app.route('/rebalance/review/confirm', methods=['POST'])
+@login_required
+def confirm_review():
+    P = current_portfolio()
+    summary = _plan_summary()
+    if summary is not None:
+        summary['review_confirmed'] = True
+        P.last_plan_summary = json.dumps(summary)
+        db.session.commit()
+        flash('Split confirmed – place the trades in order.', 'success')
+    return redirect(url_for('rebalance'))
+
+
+@app.route('/rebalance/override', methods=['POST'])
+@login_required
+def add_plan_override():
+    """Review step: in this account, buy this security for the group – all of the group's
+    buy there, or exactly an amount. Then re-plan."""
+    P = current_portfolio()
+    account = _get(Account, request.form.get('account_id'))
+    group = _get(AllocationGroup, request.form.get('group_id'))
+    sec = _get(Security, request.form.get('security_id'))
+    ids = {m.asset_class_id for m in group.members}
+    if sec.is_hybrid or sec.asset_class_id not in ids:
+        flash(f'{sec.ticker} isn\'t in one of {group.name}\'s asset classes.', 'error')
+        return redirect(url_for('rebalance', _anchor='review'))
+    try:
+        amount = _form_float('amount', None)
+    except ValueError as exc:
+        flash(str(exc), 'error')
+        return redirect(url_for('rebalance', _anchor='review'))
+    if amount is not None and amount <= 0:
+        amount = None
+    ov = PlanOverride.query.filter_by(account_id=account.id, group_id=group.id).first()
+    if ov is None:
+        ov = PlanOverride(portfolio_id=P.id, account_id=account.id, group_id=group.id)
+        db.session.add(ov)
+    ov.security_id, ov.amount = sec.id, amount
+    db.session.commit()
+    what = (f'{fmt_money(amount, P.base_currency, P.base_currency, 0)} of {sec.ticker}' if amount is not None
+            else f'{sec.ticker} for all of {group.name}')
+    try:
+        _replan(confirmed_stays=False)
+        flash(f'Override saved: {account.name} buys {what}. The plan was recalculated.', 'success')
+    except Exception as exc:
+        log.exception('Re-plan after override failed')
+        db.session.rollback()
+        flash(f'Override saved, but the plan could not be recalculated: {exc}', 'error')
+    return redirect(url_for('rebalance', _anchor='review'))
+
+
+@app.route('/rebalance/override/<int:override_id>/delete', methods=['POST'])
+@login_required
+def delete_plan_override(override_id):
+    ov = _get(PlanOverride, override_id)
+    db.session.delete(ov)
+    db.session.commit()
+    try:
+        _replan(confirmed_stays=False)
+        flash('Override removed. The plan was recalculated.', 'success')
+    except Exception as exc:
+        log.exception('Re-plan after removing an override failed')
+        db.session.rollback()
+        flash(f'Override removed, but the plan could not be recalculated: {exc}', 'error')
+    return redirect(url_for('rebalance', _anchor='review'))
 
 
 @app.route('/prices/review', methods=['POST'])
@@ -1447,10 +1536,16 @@ def review_prices():
 # ---------------------------------------------------------------------------
 # Routes – Pending redemptions (illiquid holdings)
 # ---------------------------------------------------------------------------
+def _replan(confirmed_stays=True):
+    """Re-plan with the same opt-ins as the plan on screen."""
+    prev = _plan_summary() or {}
+    return _regenerate_plan(prev.get('override'), loss_switch=bool(prev.get('loss_switch_accepted')),
+                            trim=bool(prev.get('trim_accepted')), keep_review=confirmed_stays)
+
+
 def _regenerate_after_change(message):
     try:
-        prev = _plan_summary() or {}
-        _regenerate_plan(prev.get('override'), loss_switch=bool(prev.get('loss_switch_accepted')))
+        _replan()
         flash(message, 'success')
     except Exception as exc:
         log.exception('Plan regeneration failed: %s', exc)
@@ -1594,6 +1689,10 @@ def execute_rebalance_transaction(transaction_id):
     if txn.executed:
         flash('That trade has already been recorded.', 'error')
         return redirect(url_for('rebalance'))
+    review = _plan_summary() or {}
+    if review.get('review') and not review.get('review_confirmed'):
+        flash('Confirm the split of the group buys first (Review card), then record trades.', 'error')
+        return redirect(url_for('rebalance', _anchor='review'))
     if txn.awaiting_redemption:
         flash('That buy is paid for by redemption proceeds that haven\'t arrived yet. Mark the redemption '
               'received first; the plan is rebuilt with the actual amount.', 'error')
@@ -1708,6 +1807,8 @@ def execute_rebalance_transaction(transaction_id):
             account.cash_balance = max(0.0, cash - cost_acct) if short > 0.01 else cash - cost_acct
         txn.executed = True
         txn.executed_at = datetime.utcnow()
+        if txn.action == 'BUY':                  # an override's buy, once placed, is used up
+            PlanOverride.query.filter_by(account_id=txn.account_id, security_id=txn.security_id).delete()
         db.session.commit()
         deviation = ''
         if abs(qty - txn.planned_quantity) > 1e-9 or abs(price - txn.planned_price) > 1e-9:
@@ -1717,8 +1818,7 @@ def execute_rebalance_transaction(transaction_id):
 
         # Regen is best-effort — don't let it mask the successful trade
         try:
-            prev = _plan_summary() or {}
-            _regenerate_plan(prev.get('override'), loss_switch=bool(prev.get('loss_switch_accepted')))
+            _replan()
         except Exception as regen_exc:
             # The remaining trades were planned together with the one just executed and
             # may no longer make sense on their own – don't leave half a plan on screen.
@@ -1894,6 +1994,7 @@ def _group_form(P, grp, form=None):
 def delete_group(group_id):
     grp = _get(AllocationGroup, group_id)
     name, classes = grp.name, ', '.join(m.asset_class.name for m in grp.members)
+    PlanOverride.query.filter_by(group_id=grp.id).delete()
     db.session.delete(grp)
     db.session.commit()
     flash(f'Group {name} deleted. {classes} have no target now – set them here before you generate a plan.', 'warning')

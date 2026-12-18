@@ -206,7 +206,7 @@ def test_nothing_allowed_leaves_the_cash_and_says_why():
     assert any("TFSA" in n and "no buying order" in n for n in res.notes)
     res = solve(make({TFSA: 25_000}, v, forbid=[(TFSA, ZAG), *no_equity]))
     assert not bond_trades(res)
-    assert any("ZAG can't be bought there" in n for n in res.notes)
+    assert any("ZAG can't be bought there (buying order" in n for n in res.notes)
 
 
 def test_unavailable_first_choice_is_skipped():

@@ -109,6 +109,7 @@ class Portfolio(db.Model):
 
     allocation_groups = db.relationship('AllocationGroup', back_populates='portfolio', lazy=True,
                                         cascade='all, delete-orphan')
+    plan_overrides = db.relationship('PlanOverride', lazy=True, cascade='all, delete-orphan')
 
     def __repr__(self):
         return f'<Portfolio {self.id} {self.name}>'
@@ -422,6 +423,27 @@ class GroupAccountPreference(db.Model):
 
     group = db.relationship('AllocationGroup', back_populates='preferences')
     security = db.relationship('Security', back_populates='group_preferences')
+
+
+class PlanOverride(db.Model):
+    """A review-step override: in this account, the group's buy goes to this security – all
+    of it (amount NULL), or exactly this much (base currency) with the rest following the
+    buying order. Kept across the re-plans after each recorded trade; used up when a buy
+    of that security in that account is recorded, and cleared by a fresh "Generate"."""
+    __tablename__ = 'plan_overrides'
+    __table_args__ = (db.UniqueConstraint('account_id', 'group_id', name='uq_plan_override_account_group'),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    portfolio_id = db.Column(db.Integer, db.ForeignKey('portfolios.id'), nullable=False, index=True)
+    account_id = db.Column(db.Integer, db.ForeignKey('accounts.id', ondelete='CASCADE'), nullable=False)
+    group_id = db.Column(db.Integer, db.ForeignKey('allocation_groups.id', ondelete='CASCADE'), nullable=False)
+    security_id = db.Column(db.Integer, db.ForeignKey('securities.id', ondelete='CASCADE'), nullable=False)
+    amount = db.Column(db.Float, nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    account = db.relationship('Account')
+    group = db.relationship('AllocationGroup')
+    security = db.relationship('Security')
 
 
 class ClassAccountPreference(db.Model):

@@ -41,6 +41,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   $100,000). The rate of the tier an account's net conversion falls in applies to all of it. The plan weighs it like
   trading costs, prefers a security in the account's own currency when that's otherwise equal, pays the fee from the
   account's cash, and shows it in the notes next to the amount to convert. Empty by default: spot rate, no fee.
+- **Review step for group buys.** Plans that buy into a group list each group buy with its reason, and trades can't
+  be recorded until you click *Confirm split*. Each line can be overridden (another security in that account, for all
+  of the group buy or a set amount); the plan is recalculated, and an override that breaks a limit is flagged.
+  Overrides survive the re-plans after recorded trades, are used up when their buy is recorded, and are cleared by
+  *Generate*.
+- **Trim offer.** A group class past its maximum is offered a trim (sold down in registered accounts, or at a loss in
+  non-registered ones, and rebought in the group). Off unless accepted.
 
 Without groups, maximums, buying orders or a conversion fee, the optimiser is given exactly the same problem as before.
 
@@ -50,7 +57,7 @@ Without groups, maximums, buying orders or a conversion fee, the optimiser is gi
   are dropped; a note on the Buying order card lists what was done, including any security that was allowed in only
   some accounts of a type (a buying order is per account type, so it's now allowed in all of them).
 
-> **Upgrading:** four tables and five columns (`securities.portfolio_cap_pct`, `portfolios.buying_order_notice`,
+> **Upgrading:** five tables and five columns (`securities.portfolio_cap_pct`, `portfolios.buying_order_notice`,
 > `portfolios.fx_fee_tiers`, `pending_redemptions.reinvest`, `rebalance_transactions.awaiting_redemption`) are added on startup. Redemptions
 > already pending are set to reinvest, and Securities-page restrictions are converted into buying orders (check
 > Settings → Buying order). Saving a group replaces its classes' own targets; deleting it leaves them without one, to

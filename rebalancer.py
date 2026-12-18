@@ -25,8 +25,8 @@ from datetime import datetime, timedelta
 from sqlalchemy import and_, or_
 
 from extensions import db
-from models import (BUY_CLOSED, BUY_EXISTING, Account, AssetClass, Holding, PendingRedemption, RebalanceTransaction,
-                    Security)
+from models import (BUY_CLOSED, BUY_EXISTING, Account, AssetClass, Holding, PendingRedemption, PlanOverride,
+                    RebalanceTransaction, Security)
 from services.fx import convert_to_base, get_exchange_rates
 from services.money import fmt_money
 from dataclasses import replace
@@ -186,7 +186,26 @@ def build_problem(portfolio, exchange_rates, allow_taxable_sells: bool) -> tuple
     )
     problem.orders = optimizer_class_orders(portfolio, accounts)
     groups, caps, group_notes = optimizer_groups(portfolio, accounts)
+    _apply_overrides(portfolio, problem, groups, {s.id for s in sec_in}, group_notes)
     return apply_groups(problem, groups, caps), notes + group_notes
+
+
+def _apply_overrides(portfolio, problem, groups, priced, notes) -> None:
+    """Review-step overrides (PlanOverride) onto the optimiser's input, in place. A security
+    without an amount becomes the account's only choice for the group; one with an amount is
+    bought exactly (Problem.forced_buys) and the rest of the group's money follows the order
+    without it. Either may be outside the buying order: it's allowed there for this plan."""
+    by_id = {g.id: g for g in groups}
+    for ov in PlanOverride.query.filter_by(portfolio_id=portfolio.id).all():
+        g = by_id.get(ov.group_id)
+        if g is None or ov.security_id not in priced or ov.account_id not in g.order:
+            continue
+        problem.buy_levels[(ov.account_id, ov.security_id)] = 0
+        if ov.amount is None:
+            g.order[ov.account_id] = [ov.security_id]
+        else:
+            g.order[ov.account_id] = [s for s in g.order[ov.account_id] if s != ov.security_id]
+            problem.forced_buys[(ov.account_id, ov.security_id)] = ov.amount
 
 
 def _expected_proceeds(r, base, exchange_rates) -> float:
@@ -563,8 +582,12 @@ def redemption_options(portfolio, result, problem, exchange_rates) -> list:
     return out
 
 
-def generate_plan(portfolio, taxable_override: str | None = None, loss_switch: bool = False) -> tuple[list, dict]:
+def generate_plan(portfolio, taxable_override: str | None = None, loss_switch: bool = False,
+                  trim: bool = False) -> tuple[list, dict]:
     """Solve, persist the plan, and return (transactions, summary).
+
+    trim: the user accepted the offer to trim group member classes past their maximum
+    (summary["trim_offer"]): they're sold down in registered accounts and rebought in the group.
 
     loss_switch: the user accepted the loss-switch offer – phased-out taxable holdings at
     a loss of at least Portfolio.loss_switch_min_pct are sold now and replaced. Without
@@ -584,8 +607,18 @@ def generate_plan(portfolio, taxable_override: str | None = None, loss_switch: b
     switch_set = {(c["account_id"], c["security_id"]) for c in candidates}
     if loss_switch and switch_set:
         problem = replace(problem, loss_switch=switch_set)
+    if trim:
+        problem = replace(problem, trim_over_max=True)
     result = solve(problem)
     summary = _summarise(result, problem)
+    summary["review"] = _review_items(portfolio, result, problem)
+    summary["override_warnings"] = _override_warnings(portfolio, result, problem)
+    over_max = [{"name": d["name"], "before": round(d["before"], 2), "max": d["max"]}
+                for split in result.group_split.values() for d in split if d["before"] > d["max"] + 0.01]
+    if trim:
+        summary["trim_accepted"] = over_max or True
+    elif over_max:
+        summary["trim_offer"] = over_max
     summary["mode"] = mode
     summary["notes"] = notes + summary["notes"]
     items = [{k: (round(v, 2) if isinstance(v, float) else v) for k, v in c.items()
@@ -632,6 +665,84 @@ def generate_plan(portfolio, taxable_override: str | None = None, loss_switch: b
              portfolio.id, mode, len(txns), result.taxable_sells, result.realized_gain,
              [problem.class_names[k] for k in result.out_of_band], result.status)
     return txns, summary
+
+
+def _review_items(portfolio, result, problem) -> list[dict]:
+    """The group buys to confirm on the Rebalance page, with the reason for each and the
+    other securities the group could buy instead."""
+    accounts = {a.id: a for a in Account.query.filter_by(portfolio_id=portfolio.id).all()}
+    secs = {s.id: s for s in Security.query.filter_by(portfolio_id=portfolio.id).all()}
+    from services.groups import groups_of
+    member_secs = {}
+    for g in groups_of(portfolio):
+        ids = {m.asset_class_id for m in g.members}
+        member_secs[g.id] = sorted(((s.id, s.ticker) for s in secs.values()
+                                    if not s.is_hybrid and s.asset_class_id in ids and s.buy_status != BUY_CLOSED),
+                                   key=lambda x: x[1])
+    overridden = {(o.account_id, o.group_id, o.security_id)
+                  for o in PlanOverride.query.filter_by(portfolio_id=portfolio.id)}
+    out = []
+    for b in result.group_buys:
+        a, sec = accounts.get(b["account_id"]), secs.get(b["security_id"])
+        if a is None or sec is None:
+            continue
+        reason = b["reason"]
+        if (a.id, b["group_id"], sec.id) in overridden and "override" not in reason:
+            reason = "your override"
+        out.append(dict(account_id=a.id, account=a.name, security_id=sec.id, ticker=sec.ticker,
+                        amount=round(b["amount"], 2), group=b["group"], group_id=b["group_id"], reason=reason,
+                        choices=member_secs.get(b["group_id"], [])))
+    return out
+
+
+def _override_warnings(portfolio, result, problem) -> list[str]:
+    """Limits an override breaks: a class maximum, a security maximum, a per-account limit,
+    not being on the buying order – and an amount that didn't fit the account's cash."""
+    overrides = PlanOverride.query.filter_by(portfolio_id=portfolio.id).all()
+    if not overrides:
+        return []
+    from services.groups import account_type_key, buying_orders
+    orders = buying_orders(portfolio)
+    total = result.total_value or 1.0
+    held, bought = {}, {}
+    for pos in problem.positions:
+        held[pos.security_id] = held.get(pos.security_id, 0.0) + pos.quantity
+    price = {s.id: s.price for s in problem.securities}
+    after = {s_id: q * price.get(s_id, 0.0) for s_id, q in held.items()}
+    for t in result.trades:
+        sign = 1 if t.action == "BUY" else -1
+        after[t.security_id] = after.get(t.security_id, 0.0) + sign * t.amount_base
+        if t.action == "BUY":
+            bought[(t.account_id, t.security_id)] = bought.get((t.account_id, t.security_id), 0.0) + t.amount_base
+    base = portfolio.base_currency or "CAD"
+    out = []
+    for ov in overrides:
+        sec, acc = ov.security, ov.account
+        if sec is None or acc is None or ov.group is None:
+            continue
+        what = f"Override in {acc.name} ({sec.ticker})"
+        owner, order = orders.get(sec.asset_class_id, (None, {}))
+        if sec not in order.get(account_type_key(acc), []):
+            out.append(f"{what}: {sec.ticker} isn't on {ov.group.name}'s buying order for "
+                       f"{account_type_key(acc)} accounts.")
+        if sec.portfolio_cap_pct is not None and after.get(sec.id, 0.0) / total * 100 > sec.portfolio_cap_pct + 0.01:
+            out.append(f"{what}: {sec.ticker} would be {after[sec.id] / total * 100:.1f}% of the portfolio, over its "
+                       f"{sec.portfolio_cap_pct:g}% maximum.")
+        for split in result.group_split.values():
+            for d in split:
+                m = next((m for m in ov.group.members if m.asset_class.name == d["name"]), None)
+                if m is not None and m.asset_class_id == sec.asset_class_id and d["after"] > d["max"] + 0.01:
+                    out.append(f"{what}: {d['name']} would be {d['after']:.1f}% of the portfolio, over its "
+                               f"{d['max']:g}% maximum.")
+        lim = problem.holding_limits.get((acc.id, sec.id))
+        got = bought.get((acc.id, sec.id), 0.0)
+        if lim is not None and got > lim.room + 1:
+            out.append(f"{what}: {fmt_money(got, base, base, 0)} is more than the "
+                       f"{fmt_money(lim.room, base, base, 0)} left under its per-account limit.")
+        if ov.amount is not None and got < ov.amount - max(price.get(sec.id, 0.0), ov.amount * 0.02):
+            out.append(f"{what}: only {fmt_money(got, base, base, 0)} of the {fmt_money(ov.amount, base, base, 0)} "
+                       "could be bought with the cash there.")
+    return out
 
 
 def generate_rebalance_transactions(portfolio, taxable_override: str | None = None) -> list:
