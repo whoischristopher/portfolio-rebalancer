@@ -101,6 +101,9 @@ class AccountIn:
     taxable: bool
     cash: float                       # base currency
     currency: str = "CAD"             # currency the account's cash is held in
+    # Part of `cash` that hasn't arrived yet: expected proceeds of a pending redemption. The
+    # solve treats it as cash like any other; rebalancer.py marks the buys it pays for.
+    awaiting: float = 0.0
 
 
 @dataclass

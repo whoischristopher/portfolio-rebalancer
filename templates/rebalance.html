@@ -42,7 +42,9 @@
     <h2 style="color: var(--warn);">⚠️ Action needed: file a redemption request</h2>
     <p style="color: var(--ink-2);">These holdings can't be sold on demand, and they put their asset class beyond your
         {{ "%.2f"|format(balanced_threshold) }}-point band. File a redemption request with the provider, then record it
-        here: the units are left out of planning until the money arrives, so the rest of the portfolio is ready for it.</p>
+        here: the units are left out of planning, and the expected proceeds are earmarked as cash in the same account.
+        The buys they pay for are shown as <em>waiting</em> until the money arrives. Tick <em>Withdraw</em> if the
+        money is leaving the portfolio instead.</p>
     {% for r in plan.redemptions %}
     <h3 style="font-size: 1rem; margin-top: 1rem;">{{ r.asset_class }} &ndash; redeem about {{ (r.amount)|money(none, 0) }}</h3>
     <table>
@@ -61,6 +63,8 @@
                     <input type="hidden" name="security_id" value="{{ o.security_id }}">
                     <input type="number" step="0.0001" min="0" max="{{ o.available }}" name="quantity" value="{{ o.suggested_units }}" style="width: 8rem;" title="Units requested">
                     <input type="date" name="expected_on" title="Expected payout date (optional)">
+                    <label class="small" title="The money will be withdrawn, not reinvested: leave the proceeds out of the plan">
+                        <input type="checkbox" name="withdraw" value="1"> Withdraw</label>
                     <button type="submit" class="btn btn-sm btn-primary">I've filed it</button>
                 </form>
             </td>
@@ -75,15 +79,24 @@
 {% if pending_redemptions %}
 <div class="card">
     <h2>Pending Redemptions</h2>
-    <p style="color: var(--muted);">Left out of planning until received. When the money arrives, enter the actual proceeds and mark it received: the units, book value, cash and (for taxable accounts) realised gain are updated in one step.</p>
+    <p style="color: var(--muted);">The units are left out of planning. Proceeds set to <em>Reinvest</em> are earmarked as cash in the account (at today's price), and the buys they pay for wait until the money arrives. When it does, enter the actual proceeds and mark it received: the units, book value, cash and (for taxable accounts) realised gain are updated in one step, and the plan is rebuilt with the real amount.</p>
     <table>
-        <thead><tr><th>Account</th><th>Security</th><th class="text-right">Units</th><th>Requested</th><th>Expected</th><th>Received</th><th></th></tr></thead>
+        <thead><tr><th>Account</th><th>Security</th><th class="text-right">Units</th><th class="text-right">≈ Proceeds</th><th>Proceeds</th><th>Requested</th><th>Expected</th><th>Received</th><th></th></tr></thead>
         <tbody>
         {% for r in pending_redemptions %}
         <tr>
             <td>{{ r.account.name }}</td>
             <td><strong>{{ r.security.ticker }}</strong></td>
             <td class="text-right">{{ "{:,.4f}".format(r.quantity) }}</td>
+            <td class="text-right">{{ (r.quantity * (r.security.last_price or 0))|money(r.security.currency, 0) }}</td>
+            <td>
+                <form method="POST" action="{{ url_for('set_redemption_reinvest', redemption_id=r.id) }}" style="display:flex; gap:0.4rem; align-items:center;">
+                    <input type="hidden" name="reinvest" value="{{ '0' if r.reinvest is not false else '1' }}">
+                    {% if r.reinvest is not false %}Reinvest{% else %}Withdraw{% endif %}
+                    <button type="submit" class="btn btn-sm btn-ghost" title="Switch between reinvesting and withdrawing the proceeds">
+                        {{ 'Withdraw instead' if r.reinvest is not false else 'Reinvest instead' }}</button>
+                </form>
+            </td>
             <td>{{ r.requested_on }}</td>
             <td>{% if r.expected_on %}{{ r.expected_on }}{% if r.expected_on <= today %} <span style="color:var(--warn);font-weight:bold">– due</span>{% endif %}{% else %}—{% endif %}</td>
             <td>
@@ -214,7 +227,7 @@
             <li><strong>Capital gains</strong> realised by selling in non-registered accounts (using each holding's book value). Losses aren't penalised.</li>
             <li><strong>Number of trades</strong> (plus your per-trade cost from Settings).</li>
             <li><strong>Number of positions</strong> &ndash; new positions are discouraged, and a small, scattered position gets closed out when that's cheap.</li>
-            <li><strong>Illiquid holdings</strong> (marked on the Securities page) are never sold. If they alone put a class over target, that class's target is raised to match and the others are reduced proportionally. If that's beyond your band, the page asks you to file a redemption request; once you record it, those units are left out of planning until the money arrives.</li>
+            <li><strong>Illiquid holdings</strong> (marked on the Securities page) are never sold. If they alone put a class over target, that class's target is raised to match and the others are reduced proportionally. If that's beyond your band, the page asks you to file a redemption request; once you record it, those units are left out of planning and the expected proceeds are earmarked as cash in the same account (unless you mark them as withdrawn). Buys paid for by that cash are shown as <em>waiting</em> and can't be recorded until you mark the redemption received.</li>
             <li><strong>Hybrid funds</strong> (several asset classes in one product) count toward each class by their share, so a buy is only made when it helps more than it pushes other classes off target. Products closed to new positions are only topped up where you already hold them.</li>
             <li><strong>Asset class groups</strong> (Settings) are planned as one class: the split between their members never causes a trade. Each account buys its first choice until that reaches a limit, then the next. A group that isn't over target is sold only as a last resort, to make room in an account for another class that's outside its band and can't be fixed otherwise.</li>
             <li><strong>Buying order</strong> (Settings): what each account type buys for a class or group, first choice first. What isn't listed for an account type isn't bought there.</li>
@@ -328,7 +341,7 @@ function toggleRebalancingInfo() {
         </thead>
         <tbody>
             {% for txn in transactions %}
-            <tr>
+            <tr{% if txn.awaiting_redemption %} style="opacity: 0.65;"{% endif %}>
                 <td class="text-center"><strong>{{ txn.execution_order }}</strong></td>
                 <td>
                     {% if txn.action == 'SELL' %}
@@ -380,7 +393,9 @@ function toggleRebalancingInfo() {
                     {% endif %}
                 </td>
                 <td class="text-center">
-                    {% if txn.requires_user_selection %}
+                    {% if txn.awaiting_redemption %}
+                        <span class="small" style="color: var(--warn);" title="Paid for by redemption proceeds that haven't arrived yet. Mark the redemption received to place it.">⏳ Waiting for redemption proceeds</span>
+                    {% elif txn.requires_user_selection %}
                         <button type="submit" form="select-form-{{ txn.id }}" class="btn btn-sm btn-primary">Select & Execute</button>
                     {% else %}
                         {% set x = exec_ctx[txn.id] %}
@@ -455,7 +470,7 @@ function toggleRebalancingInfo() {
     
     <div style="margin-top: 1rem; padding: 1rem; background: var(--bg); border-radius: 4px;">
         <p style="margin: 0; font-size: 0.9rem; color: var(--muted);">
-            <strong>Note:</strong> Transactions marked with * include fractional shares to use up the account's leftover cash. Foreign-currency amounts are planned at the spot rate, so the final buy may need a small adjustment.
+            <strong>Note:</strong> Transactions marked with * include fractional shares to use up the account's leftover cash. Buys marked <em>waiting</em> are paid for by redemption proceeds that haven't arrived; they're re-planned with the actual amount when you mark the redemption received. Foreign-currency amounts are planned at the spot rate, so the final buy may need a small adjustment.
         </p>
     </div>
 </div>
