@@ -323,6 +323,32 @@
     {% endif %}
 </div>
 
+<div class="card" id="changes">
+    <h2>Change history</h2>
+    <p class="card-sub" style="margin-bottom: 1rem;">Every change to this portfolio's settings, targets, groups, buying orders, securities' settings and
+        tax profile, newest first{% if changes|length >= 100 %} (the last 100){% endif %}. Times are UTC. <em>Revert</em> puts a single value back; lists such as a buying order are changed on their own page.</p>
+    {% if changes %}
+    <table>
+        <thead><tr><th>When</th><th>Setting</th><th>From</th><th>To</th><th>By</th><th></th></tr></thead>
+        <tbody>
+        {% for ch in changes %}
+        <tr>
+            <td class="small" style="white-space: nowrap;">{{ ch.changed_at.strftime('%Y-%m-%d %H:%M') }}</td>
+            <td>{{ ch.setting }}</td>
+            <td class="small">{{ ch.old_value }}</td>
+            <td class="small">{{ ch.new_value }}</td>
+            <td class="small">{{ {'form': 'you', 'revert': 'revert', 'advisor': 'advisor'}.get(ch.source, ch.source) }}</td>
+            <td>{% if ch.reverted_at %}<span class="small" style="color: var(--muted);">reverted</span>
+                {% elif ch.revert %}<form method="POST" action="{{ url_for('revert_setting_change', change_id=ch.id) }}"><button type="submit" class="btn btn-ghost btn-sm">Revert</button></form>{% endif %}</td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    {% else %}
+    <p class="small">No changes recorded yet. Changes are recorded from now on.</p>
+    {% endif %}
+</div>
+
 <div class="card">
     <h2>Account Information</h2>
     <p>Email: {{ user.email }}</p>

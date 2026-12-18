@@ -39,6 +39,7 @@ superficial losses in check. Built for Canadian investors (CAD base currency, US
 - Dashboard showing each asset class's drift from target against the balanced band
 - A person and tax profile per portfolio, with a *Tax this year* tile: marginal rate, gains realised and their tax,
   OAS clawback headroom (Ontario tax tables)
+- A change history of every setting, with one-click revert of single values
 - Amounts shown as `$` in the portfolio's base currency and `US$` (or `C$`) for the other currency
 
 ## Getting started
@@ -281,6 +282,14 @@ Dashboard's *Tax this year* tile. Figures are estimates for your own homework, n
   threshold and 15% rate, RRIF minimum factors. Only the basic personal amount is claimed (no age, pension or dividend
   credits). Other provinces can be chosen, but their tax isn't worked out yet. A year without its own tables uses the
   latest one. Sources are listed at the top of the module.
+
+### Change history
+Settings → *Change history* lists every change to the portfolio's settings, targets, groups (target, ranges, buying
+orders), class buying orders, securities' settings (asset class, buying, limits, short-term, phase-out) and the person
+and tax profile: when, from what, to what, and who (you, a revert, or later the strategy advisor). Every form is
+covered: the app compares a snapshot of the settings before and after each save (`services/changelog.py`). *Revert*
+puts a single value back and logs that too; lists such as a buying order, and settings that didn't exist before the
+change, are changed on their own page. Reverting one target can leave targets not totalling 100%, so check them.
 
 ## How the rebalancer works
 The plan comes from an optimiser (mixed-integer program, solved with HiGHS via SciPy) that weighs all possible trades
