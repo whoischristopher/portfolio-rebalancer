@@ -3,7 +3,7 @@
 
 {% block content %}
 {% set cash_total = namespace(v=0) %}
-{% for a in accounts %}{% set cash_total.v = cash_total.v + ((a.cash_balance or 0) * (exchange_rates.get(a.currency ~ '_TO_' ~ base_currency, 1.0) if a.currency != base_currency else 1.0)) %}{% endfor %}
+{% for a in accounts %}{% set cash_total.v = cash_total.v + a.cash_in_base(base_currency, exchange_rates) %}{% endfor %}
 
 <div class="page-head">
     <div>
@@ -141,7 +141,7 @@
                 <td><a href="{{ url_for('holdings') }}#account-{{ account.id }}"><strong>{{ account.name }}</strong></a></td>
                 <td>{{ account.account_type or '—' }} {% if account.is_registered %}<span class="badge badge-accent">Registered</span>{% endif %}</td>
                 <td class="text-right num">{{ account.holdings|length }}</td>
-                <td class="text-right num">{{ (account.cash_balance or 0)|money(account.currency) }}</td>
+                <td class="text-right num">{{ (account.cash_balance or 0)|money(account.currency) }}{% if account.cash_alt %}<br><span class="small">{{ account.cash_alt|money(account.alt_currency) }}</span>{% endif %}</td>
                 <td class="text-right num">{{ account.total_value_in_base_currency(exchange_rates)|money }}</td>
             </tr>
             {% endfor %}

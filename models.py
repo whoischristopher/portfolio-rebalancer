@@ -140,12 +140,61 @@ class Account(db.Model):
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     cash_balance = db.Column(db.Float, default=0.0)  # In account's currency
+    # Cash held in the other currency (USD for a CAD account, CAD for a USD one): brokers keep
+    # the two apart, and converting costs a fee (Settings).
+    cash_alt = db.Column(db.Float, default=0.0)
     
     # Relationships
     holdings = db.relationship('Holding', back_populates='account', lazy=True, cascade='all, delete-orphan')
     user = db.relationship('User', back_populates='accounts')
     portfolio = db.relationship('Portfolio', back_populates='accounts')
     
+    @property
+    def alt_currency(self) -> str:
+        return 'CAD' if (self.currency or 'CAD') == 'USD' else 'USD'
+
+    def cash_by_currency(self) -> dict:
+        """{currency: amount} of the account's cash, home currency first."""
+        return {self.currency or 'CAD': self.cash_balance or 0.0, self.alt_currency: self.cash_alt or 0.0}
+
+    def cash_in_base(self, base, exchange_rates) -> float:
+        from services.fx import convert_to_base
+        return sum(convert_to_base(v, c, base, exchange_rates) for c, v in self.cash_by_currency().items() if v)
+
+    def add_cash(self, amount, ccy, exchange_rates):
+        """Credit *amount* in *ccy* to that currency's cash (another currency: converted at spot
+        into the account's own)."""
+        from services.fx import convert_to_base
+        home = self.currency or 'CAD'
+        if ccy == self.alt_currency:
+            self.cash_alt = (self.cash_alt or 0.0) + amount
+        else:
+            self.cash_balance = (self.cash_balance or 0.0) + (
+                amount if ccy == home else convert_to_base(amount, ccy, home, exchange_rates))
+
+    def spend_cash(self, amount, ccy, exchange_rates) -> float:
+        """Pay *amount* in *ccy*: from that currency's cash first, the rest converted at spot from
+        the other. Returns the shortfall (in *ccy*) left after both are used up, without
+        taking either below 0 for it."""
+        from services.fx import convert_to_base
+        home = self.currency or 'CAD'
+        mine, other = ('cash_alt', 'cash_balance') if ccy == self.alt_currency else ('cash_balance', 'cash_alt')
+        mine_ccy = ccy if ccy in (home, self.alt_currency) else home
+        need = amount if mine_ccy == ccy else convert_to_base(amount, ccy, mine_ccy, exchange_rates)
+        have = getattr(self, mine) or 0.0
+        take = min(max(have, 0.0), need)
+        setattr(self, mine, have - take)
+        need -= take
+        if need <= 1e-9:
+            return 0.0
+        other_ccy = self.alt_currency if mine == 'cash_balance' else home
+        need_other = convert_to_base(need, mine_ccy, other_ccy, exchange_rates)
+        have = getattr(self, other) or 0.0
+        take = min(max(have, 0.0), need_other)
+        setattr(self, other, have - take)
+        left = convert_to_base(need_other - take, other_ccy, ccy, exchange_rates)
+        return left if left > 1e-6 else 0.0
+
     def total_value_in_base_currency(self, exchange_rates):
         '''Calculate total account value in base currency'''
         total = 0

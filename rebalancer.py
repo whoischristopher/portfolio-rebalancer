@@ -140,8 +140,9 @@ def build_problem(portfolio, exchange_rates, allow_taxable_sells: bool) -> tuple
 
     acc_in = [AccountIn(
         id=a.id, name=a.name, taxable=not a.is_registered, currency=a.currency or base,
-        cash=(convert_to_base(a.cash_balance or 0.0, a.currency or base, base, exchange_rates) + awaiting.get(a.id, 0.0)
-              - taking.get(a.id, 0.0)),
+        cash=a.cash_in_base(base, exchange_rates) + awaiting.get(a.id, 0.0) - taking.get(a.id, 0.0),
+        foreign_cash={a.alt_currency: convert_to_base(a.cash_alt, a.alt_currency, base, exchange_rates)}
+        if (a.cash_alt or 0.0) > 0 else {},
         awaiting=awaiting.get(a.id, 0.0),
     ) for a in accounts]
     pos_in = []
