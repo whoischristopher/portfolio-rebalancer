@@ -24,7 +24,7 @@
         <p class="card-sub">Inside its range a class never causes a trade. Above the maximum, new money goes elsewhere but nothing is sold. Below the minimum, the group's new money goes there first.</p></div></div>
     <div class="table-wrap">
     <table>
-        <thead><tr><th>In the group</th><th class="text-right">Now</th><th class="text-right">Own target</th><th class="text-right">Minimum %</th><th class="text-right">Maximum %</th></tr></thead>
+        <thead><tr><th>In the group</th><th class="text-right">Now</th><th class="text-right">Own target</th><th class="text-right">Minimum %</th><th class="text-right">Maximum %</th>{% if spending %}<th class="text-right" title="Spending tiers: a minimum in years of spending (Settings). The larger of it and the % minimum applies once tiers are active, and a shortfall past the band is fixed like any drift.">Min. years of spending</th>{% endif %}</tr></thead>
         <tbody>
         {% for c in classes %}
         <tr class="target-row">
@@ -36,11 +36,14 @@
             <td class="text-right">{% if not c.elsewhere %}<input type="text" inputmode="decimal" class="pct-input" name="{{ k }}_{{ c.ac.id }}" value="{{ v }}" data-class-field="{{ c.ac.id }}"
                 placeholder="{{ '0' if k == 'min' else 'target' }}" aria-label="{{ 'Minimum' if k == 'min' else 'Maximum' }} for {{ c.ac.name }}">{% endif %}</td>
             {% endfor %}
+            {% if spending %}<td class="text-right">{% if not c.elsewhere %}<input type="text" inputmode="decimal" class="pct-input" name="years_{{ c.ac.id }}" value="{{ c.years }}"
+                placeholder="—" aria-label="Minimum in years of spending for {{ c.ac.name }}">{% endif %}</td>{% endif %}
         </tr>
         {% endfor %}
         </tbody>
     </table>
     </div>
+    {% if spending %}<p class="help" style="padding: 0 1.5rem 0;">Min. years of spending: for a short-term (T2) class, e.g. 3 years × {{ spending.need|money(none, 0) }} = {{ (3 * spending.need)|money(none, 0) }} today. {{ 'Active now.' if spending.active else 'Applies from ' ~ spending.starts ~ '.' }}</p>{% endif %}
     <p class="help" style="padding: 0 1.5rem 1.1rem;">Once saved, the group's target replaces the classes' own targets.</p>
 </div>
 

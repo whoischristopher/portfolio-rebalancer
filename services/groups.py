@@ -12,6 +12,7 @@ total_target() rather than reading Target directly, so groups are counted everyw
 The planning rules themselves are in services/optimizer.py (apply_groups).
 """
 from extensions import db
+from services.spending import member_floors
 from models import (Account, AllocationGroup, AllocationGroupMember, AssetClass, ClassAccountPreference,
                     GroupAccountPreference, Security, Target)
 from services.entry import ACCOUNT_TYPES, EntryError, parse_amount
@@ -104,7 +105,8 @@ def optimizer_groups(portfolio, accounts) -> tuple[list, dict, list[str]]:
                          'longer in its asset classes, so skipped (Settings, Asset class groups).')
         out.append(GroupIn(id=g.id, name=g.name, target=g.target_percentage,
                            members={m.asset_class_id: (m.min_percentage, m.max_percentage) for m in g.members},
-                           order={a.id: [s.id for s in order.get(account_type_key(a), [])] for a in accounts}))
+                           order={a.id: [s.id for s in order.get(account_type_key(a), [])] for a in accounts},
+                           floors=member_floors(portfolio, g)))
     caps = {s.id: s.portfolio_cap_pct for s in Security.query.filter_by(portfolio_id=portfolio.id).all()
             if s.portfolio_cap_pct is not None}
     return out, caps, notes
@@ -170,10 +172,14 @@ def save_group(portfolio, form, group=None) -> tuple[AllocationGroup, list[str]]
         lo, hi = 0.0 if lo is None else lo, target if hi is None else hi
         if lo > hi:
             raise EntryError(f'{ac.name}: the minimum ({lo:g}%) is more than the maximum ({hi:g}%).')
-        members[ac.id] = (lo, hi)
+        raw = (form.get(f'years_{ac.id}') or '').strip()
+        years = parse_amount(raw, f'Years of spending for {ac.name}', minimum=0) if raw else None
+        if years is not None and years > 50:
+            raise EntryError(f'Years of spending for {ac.name} must be 50 or less.')
+        members[ac.id] = (lo, hi, years or None)
     if len(members) < 2:
         raise EntryError('Choose at least two asset classes for the group.')
-    lows, highs = sum(lo for lo, _ in members.values()), sum(hi for _, hi in members.values())
+    lows, highs = sum(m[0] for m in members.values()), sum(m[1] for m in members.values())
     if not lows - 1e-9 <= target <= highs + 1e-9:
         raise EntryError(f'The {target:g}% target can\'t be reached: the minimums add up to {lows:g}% and the maximums '
                          f'to {highs:g}%. The target has to be between the two.')
@@ -205,11 +211,12 @@ def save_group(portfolio, form, group=None) -> tuple[AllocationGroup, list[str]]
     for k, m in have.items():
         if k not in members:
             group.members.remove(m)
-    for k, (lo, hi) in members.items():
+    for k, (lo, hi, years) in members.items():
         if k in have:
-            have[k].min_percentage, have[k].max_percentage = lo, hi
+            have[k].min_percentage, have[k].max_percentage, have[k].min_years = lo, hi, years
         else:
-            group.members.append(AllocationGroupMember(asset_class_id=k, min_percentage=lo, max_percentage=hi))
+            group.members.append(AllocationGroupMember(asset_class_id=k, min_percentage=lo, max_percentage=hi,
+                                                       min_years=years))
     group.preferences.clear()
     db.session.flush()                                                # free the unique ranks before re-adding
     for t, secs in orders.items():

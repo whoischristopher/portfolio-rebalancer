@@ -77,6 +77,34 @@
 </div>
 {% endif %}
 
+{% if spending and spending.withdrawals %}
+<div class="card" id="withdrawal">
+    <h2>External cash (T1)</h2>
+    {% set w = spending.withdrawal %}
+    {% if w %}
+    {% set wa = accounts|selectattr('id', 'equalto', w.account_id)|first %}
+    <p>Planned withdrawal: <strong>{{ w.amount|money(none, 0) }}</strong> from <strong>{{ wa.name if wa else 'an account that no longer exists' }}</strong>. The plan raises it there and balances the rest without it.
+        Place the plan's trades in that account, withdraw the cash at your brokerage, then mark it done: the account's cash goes down by the amount.</p>
+    <div style="display: flex; gap: 0.5rem;">
+        <form method="POST" action="{{ url_for('withdrawal_done') }}"><button type="submit" class="btn btn-sm btn-success">Withdrawn – take it off the cash</button></form>
+        <form method="POST" action="{{ url_for('set_withdrawal') }}"><input type="hidden" name="cancel" value="1"><button type="submit" class="btn btn-sm btn-ghost">Cancel the withdrawal</button></form>
+    </div>
+    {% else %}
+    <p><strong>Do you need to withdraw from the portfolio to fund external cash?</strong>
+        {% if spending.external_target %}Your target outside the portfolio is {{ spending.external_target|money(none, 0) }} ({{ '%g'|format(spending.external_years) }} years × {{ spending.need|money(none, 0) }}). {% endif %}
+        The app can't see that cash, so enter what you need to top it up.</p>
+    <form method="POST" action="{{ url_for('set_withdrawal') }}" style="display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center;">
+        <input type="text" inputmode="decimal" name="amount" placeholder="Amount ({{ base_currency }})" aria-label="Amount to withdraw" style="width: 10rem;">
+        <select name="account_id" aria-label="Account to withdraw from">
+            {% for a in accounts %}<option value="{{ a.id }}">{{ a.name }}{{ ' (registered: the withdrawal is taxable income)' if a.is_registered and a.account_type not in ('TFSA', 'FHSA') else '' }}</option>{% endfor %}
+        </select>
+        <button type="submit" class="btn btn-sm">Plan the withdrawal</button>
+    </form>
+    <p class="small" style="color: var(--muted); margin-top: 0.5rem;">You choose the account: which one to draw from is a tax decision (RRSP/RRIF withdrawals are income, LIRA withdrawals are restricted, non-registered sales may realise gains).</p>
+    {% endif %}
+</div>
+{% endif %}
+
 {% if pending_redemptions %}
 <div class="card">
     <h2>Pending Redemptions</h2>

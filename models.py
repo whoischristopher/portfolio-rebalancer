@@ -86,6 +86,16 @@ class Portfolio(db.Model):
     # Currency conversion fee schedule, JSON [[from amount (base), % fee], …] ascending from 0.
     # NULL/empty = conversions are free (planned at spot rate).
     fx_fee_tiers = db.Column(db.Text)
+    # Spending tiers (Settings). Off unless a spending need is set. The need is a yearly
+    # amount in the base currency as of spending_as_of, indexed by spending_index_pct a year.
+    spending_need = db.Column(db.Float)
+    spending_as_of = db.Column(db.Date)
+    spending_index_pct = db.Column(db.Float, default=2.0)
+    retirement_date = db.Column(db.Date)              # withdrawals start; the prompt shows from here
+    tiers_lead_years = db.Column(db.Float, default=0.0)   # short-term minimums apply this long before it
+    external_cash_years = db.Column(db.Float)         # T1: years of spending to keep outside the portfolio
+    # A withdrawal to fund external cash, planned until marked done: JSON {"account_id", "amount" (base)}.
+    planned_withdrawal = db.Column(db.Text)
 
     @property
     def fx_tiers(self) -> list:
@@ -403,6 +413,9 @@ class AllocationGroupMember(db.Model):
     asset_class_id = db.Column(db.Integer, db.ForeignKey('asset_classes.id'), nullable=False, unique=True)
     min_percentage = db.Column(db.Float, nullable=False, default=0.0)
     max_percentage = db.Column(db.Float, nullable=False)
+    # Spending tiers: a minimum in years of (indexed) spending instead of a %, used once
+    # tiers are active; the larger of the two applies. NULL = the % minimum only.
+    min_years = db.Column(db.Float)
 
     group = db.relationship('AllocationGroup', back_populates='members')
     asset_class = db.relationship('AssetClass', back_populates='group_membership')
