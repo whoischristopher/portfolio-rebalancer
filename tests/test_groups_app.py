@@ -175,12 +175,21 @@ def test_edit_and_delete(env):
         assert not GroupAccountPreference.query.filter_by(group_id=gid).count()
 
 
-def test_restriction_on_the_securities_page_still_wins(env):
+def test_old_restriction_is_taken_off_the_group_order(env):
+    """Upgrading: BIV was restricted to the TFSA, so it comes off the group's RRSP list."""
     app, db, c, ids = env
-    c.post(f"/securities/{ids['sec']['BIV']}/preference",
-           data={"restriction_type": "restricted_to_accounts", "allowed_accounts[]": [ids["acc"]["My TFSA"]]})
-    page = save(c, ids)
-    assert "BIV can&#39;t be bought in My RRSP" in page
+    save(c, ids)
+    from migrations import convert_security_preferences
+    from models import SecurityPreference
+    with app.app_context():
+        db.session.add(SecurityPreference(user_id=ids["user"], portfolio_id=ids["p"], security_id=ids["sec"]["BIV"],
+                                          restriction_type="restricted_to_accounts",
+                                          account_config={"allowed": [ids["acc"]["My TFSA"]]}))
+        db.session.commit()
+        convert_security_preferences()
+        assert not SecurityPreference.query.count()
+    page = c.get("/settings").get_data(as_text=True)
+    assert "taken off Bonds&#39;s buying order for RRSP accounts" in page
     c.post("/rebalance/generate")
     assert ("BUY", "My RRSP", "ZAG") in plan(app, ids)
 

@@ -45,9 +45,9 @@ def test_rebalance_flow():
                                ("XEF", "Intl Equity", "CAD", None), ("ZAG", "Bonds", "CAD", None), ("VAB", "Bonds", "CAD", 23.0)):
             S[t] = Security(portfolio_id=P, ticker=t, name=t, asset_class_id=acs[ac].id, currency=ccy, last_price=lp)
         db.session.add_all(S.values()); db.session.flush()
-        rrsp = Account(user_id=u.id, portfolio_id=P, name="RRSP", is_registered=True, cash_balance=0, currency="CAD")
-        tfsa = Account(user_id=u.id, portfolio_id=P, name="TFSA", is_registered=True, cash_balance=1000, currency="CAD")
-        nr = Account(user_id=u.id, portfolio_id=P, name="Non-Reg", is_registered=False, cash_balance=0, currency="CAD")
+        rrsp = Account(user_id=u.id, portfolio_id=P, name="RRSP", account_type="RRSP", is_registered=True, cash_balance=0, currency="CAD")
+        tfsa = Account(user_id=u.id, portfolio_id=P, name="TFSA", account_type="TFSA", is_registered=True, cash_balance=1000, currency="CAD")
+        nr = Account(user_id=u.id, portfolio_id=P, name="Non-Reg", account_type="Non-Registered", is_registered=False, cash_balance=0, currency="CAD")
         db.session.add_all([rrsp, tfsa, nr]); db.session.flush()
         db.session.add(SecurityPreference(user_id=u.id, portfolio_id=P, security_id=S["ITOT"].id, restriction_type="restricted_to_accounts",
                                           account_config={"allowed": [rrsp.id]}))
@@ -57,6 +57,11 @@ def test_rebalance_flow():
                                  (nr, "XIC", 2000, 40, 50000.0), (nr, "XUU", 200, 60, 14000.0)):
             db.session.add(Holding(account_id=acc.id, security_id=S[t].id, quantity=q, price=p, book_value=bv))
         db.session.commit()
+        # The old Securities-page restriction becomes a US Equity buying order, as on upgrade
+        from migrations import convert_security_preferences
+        convert_security_preferences()
+        assert sorted((p.account_type, p.rank, p.security.ticker) for p in acs["US Equity"].buying_order) == [
+            ("Non-Registered", 1, "XUU"), ("RRSP", 1, "ITOT"), ("RRSP", 2, "XUU"), ("TFSA", 1, "XUU")]
         uid, pid, ids = u.id, P, {k: v.id for k, v in S.items()}
         acc_ids = {a.name: a.id for a in (rrsp, tfsa, nr)}
 

@@ -30,7 +30,7 @@ superficial losses in check. Built for Canadian investors (CAD base currency, US
 - Registered vs taxable accounts, with book value (ACB) tracked only where it matters for tax
 - Prices from your own Google Sheet (`GOOGLEFINANCE`), refreshed automatically when stale
 - An optimiser (mixed-integer program) that plans all trades at once: drift band, realised gains, trade count,
-  account preferences, superficial-loss rule, illiquid and provider-managed holdings, per-account maximum
+  buying order per account type, superficial-loss rule, illiquid and provider-managed holdings, per-account maximum
   allocations, hybrid funds covering several asset classes, products closed to new positions
 - Asset class groups: one target for, say, all bonds, with the fund chosen per account type
 - A check of typed prices (private funds etc.) before each plan when they haven't been updated for a few days
@@ -68,9 +68,14 @@ Securities and Targets can be edited on their own pages.
 ## Securities
 - One price per security, used by every holding of it. Either filled from your price sheet (auto-update on) or typed
   by hand (e.g. private funds – turn auto-update off).
-- **Account restrictions and priorities** (Securities page): *Restricted* – only the listed accounts may hold it
-  (a hard rule); *Prioritized* – prefer some accounts over others (a preference). Use these for asset location, e.g.
-  keep US-listed ETFs in the RRSP for the withholding-tax treaty exemption.
+- **Buying order** (Settings → Buying order): for an asset class, what each account type buys, first choice first,
+  e.g. US equity – RRSP: XUS, then VFV; TFSA: VFV (US-listed ETFs only in the RRSP, for the withholding-tax treaty
+  exemption). The next choice is used only when the earlier ones are at a limit or can't be bought, and the order wins
+  over topping up an existing position. What isn't listed for an account type isn't bought there, and a type with no
+  list doesn't buy the class. A class with no buying order buys any of its securities in any account. Classes in a
+  group use the group's buying order (below). The Securities page shows where each security is bought.
+  This replaces the old per-security *Restricted* / *Prioritized* settings: on upgrade, restrictions become buying
+  orders (a note on the Buying order card says what was converted) and priorities are dropped.
 - **Illiquid** (private funds and similar): bought but never sold. If they alone exceed their class's target, the
   other targets shrink proportionally; beyond the band, the Rebalance page suggests a redemption request (how many
   units, from which accounts – registered first). Recorded requests are left out of planning until you mark them
@@ -117,15 +122,13 @@ Securities and Targets can be edited on their own pages.
   - **Treat as identical for the superficial-loss rule** (default on): two funds tracking the same index may be
     identical property, so a loss sale of one and a purchase of the other within 30 days are kept apart, and recent
     trades of either count for both. Untick only if you're sure they aren't (check with a tax professional).
-  - **Replacement by account preferences (automatic):** choose *By account preferences* and each account gets the
-    security of the same asset class that your asset-location preferences favour there. Example: Canadian bonds, B
-    restricted to the RRSP and C prioritized for the non-registered account → A is replaced by B in the RRSP and by C
-    in the non-registered account. The pick per account: lowest priority level there (Restricted-to and P1 = best,
-    unlisted under Prioritized = last), then a security whose preference names that account over one with no
-    preference, then the one already held most there, then in the portfolio. The edit page shows what automatic
-    picks for each account. Or pick **one security** for every account instead.
+  - **Replacement by buying order (automatic):** choose *By buying order* and each account gets the first security
+    on the buying order for its account type (the group's, if the class is in one). Example: Canadian bonds, with B
+    first for RRSP accounts and C first for non-registered ones → A is replaced by B in the RRSP and by C in the
+    non-registered account. A class without a buying order takes the security already held most in that account,
+    then in the portfolio. The edit page shows what automatic picks for each account. Or pick **one security** for every account instead.
   - **Exceptions per account** (optional): a specific replacement, or *Keep* the old security, in chosen accounts;
-    they win over the default. An explicit replacement must be allowed in that account under its restrictions – if it
+    they win over the default. An explicit replacement must be on the buying order for that account's type – if it
     isn't, or automatic finds nothing allowed, that account is paused (you're warned on save and in the plan).
   - Each plan says how much was moved and what's left, split registered/taxable. A migration pauses in an account
     (with a note) if its replacement has no price or isn't allowed there. Deleting the default replacement ends the
@@ -180,10 +183,9 @@ All percentages are of the whole portfolio, cash included.
 - **The group is planned as one class.** Its classes have no target of their own, and the split between them never
   causes a trade.
 - **Buying order:** each account buys its type's first choice. The next one is used only when the earlier ones are at
-  a limit (class maximum, security maximum, maximum per broker account) or can't be bought there (restricted, no
-  price, phased out, sold at a loss in the last 30 days). The order wins over topping up an existing position. An
-  account type with no order doesn't buy the group; Settings points these out. A *Restricted* security stays
-  restricted.
+  a limit (class maximum, security maximum, maximum per broker account) or can't be bought there (closed to new
+  money, no price, phased out, sold at a loss in the last 30 days). The order wins over topping up an existing
+  position. An account type with no order doesn't buy the group; Settings points these out.
 - **Maximums steer buys only.** A class or security that grows past its maximum isn't sold; new money goes elsewhere.
 - **Minimums** get the group's new money first, ahead of the buying order, but never cause a trade.
 - **Over target:** registered accounts sell first, so there's no tax – except that a non-registered holding at a loss
@@ -266,7 +268,7 @@ The fields come pre-filled with the plan's numbers, so a trade that went exactly
   buy of the same ticker in the other.
 
 ## Not (yet) handled
-Tax-loss harvesting, asset location beyond security restrictions/priorities, cross-account transfers, and trades
+Tax-loss harvesting, asset location beyond buying orders by account type (no per-account exceptions), cross-account transfers, and trades
 placed outside the app (they aren't seen by the 30-day superficial-loss window).
 
 ## Installation

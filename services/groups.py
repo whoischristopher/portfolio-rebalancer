@@ -1,5 +1,10 @@
 """
-services/groups.py – Asset class groups: one target for several classes.
+services/groups.py – Asset class groups (one target for several classes) and buying orders.
+
+A buying order says what accounts of a type buy for a group, or for a class that isn't in
+one: an ordered list of securities, the next used only when the ones before it are at a
+limit or can't be bought. What isn't on an account type's list isn't bought there. A class
+with no buying order at all may buy any of its securities anywhere.
 
 A class is planned either on its own (a Target row) or as a member of one AllocationGroup,
 never both. Anything that shows or adds up targets should go through planning_rows() /
@@ -7,8 +12,8 @@ total_target() rather than reading Target directly, so groups are counted everyw
 The planning rules themselves are in services/optimizer.py (apply_groups).
 """
 from extensions import db
-from models import (Account, AllocationGroup, AllocationGroupMember, AssetClass, GroupAccountPreference, Security,
-                    SecurityPreference, Target)
+from models import (Account, AllocationGroup, AllocationGroupMember, AssetClass, ClassAccountPreference,
+                    GroupAccountPreference, Security, Target)
 from services.entry import ACCOUNT_TYPES, EntryError, parse_amount
 
 
@@ -54,9 +59,26 @@ def total_target(portfolio) -> float:
 # --------------------------------------------------------------------------- #
 # For the rebalancer
 # --------------------------------------------------------------------------- #
+def class_orders(portfolio) -> dict:
+    """{asset_class_id: (AssetClass, {account type: [Security, …]})} for every class that has a
+    buying order of its own and isn't in a group."""
+    grouped, out = grouped_class_ids(portfolio), {}
+    for ac in AssetClass.query.filter_by(portfolio_id=portfolio.id).all():
+        if ac.id in grouped or not ac.buying_order:
+            continue
+        order = {}
+        for pref in ac.buying_order:                                 # sorted by rank
+            if pref.security.asset_class_id == ac.id:
+                order.setdefault(pref.account_type, []).append(pref.security)
+        out[ac.id] = (ac, order)
+    return out
+
+
 def buying_orders(portfolio) -> dict:
-    """{asset_class_id: (group, {account type: [Security, …]})} for every grouped class."""
-    out = {}
+    """{asset_class_id: (owner, {account type: [Security, …]})} for every class with a buying
+    order: its group's when it's in one (owner = AllocationGroup), else its own (owner =
+    AssetClass). Classes without one are left out."""
+    out = class_orders(portfolio)
     for g in groups_of(portfolio):
         ids = {m.asset_class_id for m in g.members}
         order = {}
@@ -86,6 +108,24 @@ def optimizer_groups(portfolio, accounts) -> tuple[list, dict, list[str]]:
     caps = {s.id: s.portfolio_cap_pct for s in Security.query.filter_by(portfolio_id=portfolio.id).all()
             if s.portfolio_cap_pct is not None}
     return out, caps, notes
+
+
+def optimizer_class_orders(portfolio, accounts) -> dict:
+    """{asset_class_id: GroupRules} for classes with a buying order of their own. Only
+    single-class securities are ranked; a hybrid on the list is simply allowed there."""
+    from services.optimizer import GroupRules
+    out = {}
+    for k, (ac, order) in class_orders(portfolio).items():
+        out[k] = GroupRules(ac.name, {a.id: [s.id for s in order.get(account_type_key(a), []) if not s.is_hybrid]
+                                      for a in accounts}, [])
+    return out
+
+
+def allowed_by_order(portfolio, accounts) -> dict:
+    """{asset_class_id: {(account_id, security_id), …}} for every class with a buying order of
+    its own: what may be bought where. Securities of other classes aren't affected."""
+    return {k: {(a.id, s.id) for a in accounts for s in order.get(account_type_key(a), [])}
+            for k, (ac, order) in class_orders(portfolio).items()}
 
 
 # --------------------------------------------------------------------------- #
@@ -196,15 +236,69 @@ def group_warnings(portfolio, group) -> list[str]:
     if missing:
         out.append(f'No {group.name} will be bought in {", ".join(missing)} accounts: they have no buying order.')
     levels = _buy_levels(portfolio, accounts, list({s.id: s for secs in order.values() for s in secs}.values()))
-    prefs = {p.security_id: p.restriction_type for p in SecurityPreference.query.filter_by(portfolio_id=portfolio.id)}
     for a in accounts:
         no = [s.ticker for s in order.get(account_type_key(a), []) if (a.id, s.id) not in levels]
         if no:
-            restricted = any(prefs.get(s.id) == 'restricted_to_accounts' for s in order[account_type_key(a)])
-            out.append(f'{", ".join(no)} can\'t be bought in {a.name}'
-                       + (' because of its account restriction on the Securities page' if restricted else
-                          ' (New money setting on the security)') + ', so it will be skipped there.')
+            out.append(f'{", ".join(no)} can\'t be bought in {a.name} (New money setting on the security), '
+                       'so it will be skipped there.')
     total = total_target(portfolio)
     if abs(total - 100) > 0.01:
         out.append(f'Your targets now add up to {total:g}%. They need to total 100% before you can generate a plan.')
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Buying order of a class on its own (Settings → Buying order)
+# --------------------------------------------------------------------------- #
+def class_types_to_show(portfolio, ac) -> list[str]:
+    """Account types this portfolio uses, plus any the class already has an order for."""
+    used = {account_type_key(a) for a in Account.query.filter_by(portfolio_id=portfolio.id).all()}
+    used |= {p.account_type for p in ac.buying_order}
+    return sorted(used, key=lambda t: (ACCOUNT_TYPES.index(t) if t in ACCOUNT_TYPES else 99, t))
+
+
+def save_class_order(portfolio, ac, form) -> None:
+    """Replace a class's buying order from the edit form (order_<type> lists of security ids).
+    With form['clear'] = '1' the order is removed: any of its securities, anywhere.
+    Raises EntryError with nothing changed (the caller rolls back)."""
+    securities = {s.id: s for s in Security.query.filter_by(portfolio_id=portfolio.id).all()}
+    orders = {}
+    if form.get('clear') != '1':
+        for t in class_types_to_show(portfolio, ac):
+            chosen = []
+            for raw in form.getlist(f'order_{t}'):
+                if not raw:
+                    continue
+                sec = securities.get(int(raw)) if raw.isdigit() else None
+                if sec is None or sec.asset_class_id != ac.id:
+                    raise EntryError(f'{sec.ticker if sec else "That security"} isn\'t in {ac.name} '
+                                     f'(buying order for {t}).')
+                if sec in chosen:
+                    raise EntryError(f'{sec.ticker} is listed twice in the buying order for {t}.')
+                chosen.append(sec)
+            orders[t] = chosen
+    ClassAccountPreference.query.filter_by(asset_class_id=ac.id).delete()
+    db.session.flush()
+    for t, secs in orders.items():
+        for n, sec in enumerate(secs, 1):
+            db.session.add(ClassAccountPreference(asset_class_id=ac.id, account_type=t, rank=n, security_id=sec.id))
+    db.session.flush()
+    db.session.expire(ac, ['buying_order'])
+
+
+def class_order_warnings(portfolio, ac) -> list[str]:
+    """Things that are allowed but probably not intended."""
+    if not ac.buying_order:
+        return []
+    accounts = Account.query.filter_by(portfolio_id=portfolio.id).all()
+    have = {p.account_type for p in ac.buying_order}
+    missing = sorted({account_type_key(a) for a in accounts} - have)
+    out = []
+    if missing:
+        out.append(f'No {ac.name} will be bought in {", ".join(missing)} accounts: they have no buying order.')
+    unlisted = sorted({s.ticker for s in ac.securities if s.buy_status != 'closed' and not s.is_phasing_out}
+                      - {p.security.ticker for p in ac.buying_order})
+    if unlisted:
+        out.append(f'{", ".join(unlisted)} {"are" if len(unlisted) > 1 else "is"} on no list, so '
+                   f'{"they" if len(unlisted) > 1 else "it"} won\'t be bought anywhere.')
     return out

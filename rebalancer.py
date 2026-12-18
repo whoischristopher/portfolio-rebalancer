@@ -26,12 +26,13 @@ from sqlalchemy import and_, or_
 
 from extensions import db
 from models import (BUY_CLOSED, BUY_EXISTING, Account, AssetClass, Holding, PendingRedemption, RebalanceTransaction,
-                    Security, SecurityPreference)
+                    Security)
 from services.fx import convert_to_base, get_exchange_rates
 from services.money import fmt_money
 from dataclasses import replace
 
-from services.groups import account_type_key, buying_orders, grouped_class_ids, optimizer_groups, single_targets, total_target
+from services.groups import (account_type_key, allowed_by_order, buying_orders, grouped_class_ids, optimizer_class_orders,
+                             optimizer_groups, single_targets, total_target)
 from services.optimizer import (AccountIn, HoldingLimit, PositionIn, Problem, SecurityIn, apply_groups,
                                 loss_switch_candidates, solve)
 from services.prices import normalize_ticker
@@ -46,36 +47,27 @@ TAXABLE_MODES = ("never", "ask", "allow")
 # Snapshot
 # --------------------------------------------------------------------------- #
 def _buy_levels(portfolio, accounts, securities) -> dict:
-    """(account_id, security_id) -> priority level (0 = best). Missing = may not buy.
+    """(account_id, security_id) -> priority level (always 0). Missing = may not buy.
 
-    unrestricted / no preference   → level 0 everywhere
-    restricted_to_accounts         → level 0 in allowed accounts, forbidden elsewhere
-    prioritized_accounts           → priority_1/2/3 → level 0/1/2, unlisted accounts → 3
-                                     (a soft preference, never a hard exclusion)
-    On top of that, Security.buy_status: 'existing' → only accounts already holding it,
-    'closed' → none.
+    A class with a buying order of its own (services/groups.py) is bought only where its
+    account type's list has the security; a class without one, anywhere. Grouped classes are
+    narrowed to the group's order later, by apply_groups. On top of that,
+    Security.buy_status: 'existing' → only accounts already holding it, 'closed' → none.
     """
-    prefs = {p.security_id: p for p in SecurityPreference.query.filter_by(portfolio_id=portfolio.id).all()}
+    allowed = allowed_by_order(portfolio, accounts)
     levels = {}
     for sec in securities:
-        pref = prefs.get(sec.id)
-        rtype = pref.restriction_type if pref else "unrestricted"
-        cfg = (pref.account_config or {}) if pref else {}
         if sec.buy_status == BUY_CLOSED:
             continue
         held_by = ({h.account_id for h in sec.holdings if h.quantity > 1e-9}
                    if sec.buy_status == BUY_EXISTING else None)
+        only = allowed.get(sec.asset_class_id)
         for acc in accounts:
             if held_by is not None and acc.id not in held_by:
                 continue
-            if rtype == "restricted_to_accounts":
-                if acc.id in cfg.get("allowed", []):
-                    levels[(acc.id, sec.id)] = 0
-            elif rtype == "prioritized_accounts":
-                lvl = next((n - 1 for n in (1, 2, 3) if acc.id in cfg.get(f"priority_{n}", [])), 3)
-                levels[(acc.id, sec.id)] = lvl
-            else:
-                levels[(acc.id, sec.id)] = 0
+            if only is not None and (acc.id, sec.id) not in only:
+                continue
+            levels[(acc.id, sec.id)] = 0
     return levels
 
 
@@ -191,6 +183,7 @@ def build_problem(portfolio, exchange_rates, allow_taxable_sells: bool) -> tuple
         fractional_final=bool(portfolio.precision_rebalancing),
         base_currency=portfolio.base_currency or 'CAD',
     )
+    problem.orders = optimizer_class_orders(portfolio, accounts)
     groups, caps, group_notes = optimizer_groups(portfolio, accounts)
     return apply_groups(problem, groups, caps), notes + group_notes
 
@@ -227,26 +220,22 @@ def _holding_limits(accounts, securities, base, exchange_rates) -> dict:
     return out
 
 
-def replacement_map(portfolio, security, accounts, securities, levels=None, prefs=None, priced_ids=None,
+def replacement_map(portfolio, security, accounts, securities, levels=None, priced_ids=None,
                     auto_only=False) -> dict:
     """Where *security* is being phased out, and into what: {account_id: (replacement, problem)}.
 
     Per account: its own override wins (replacement None = keep it there); otherwise the
-    fixed default (replaced_by); otherwise, with phase_out_auto, the security of the same
-    asset class the account preferences favour in that account:
-      lowest priority level there (Restricted-to → 0, Prioritized P1/P2/P3 → 0/1/2,
-      unlisted → 3, no preference → 0), then one whose preference names this account
-      (more specific than "unrestricted"), then the most already held in that account,
-      then in the portfolio, then by ticker. In an asset class group, the group's buying
-      order for that account decides instead (so it may be another class of the group).
+    fixed default (replaced_by); otherwise, with phase_out_auto, the first security on the
+    buying order for that account's type – the group's when the class is in one (so it may
+    be another class of the group), else the class's own. A class without a buying order
+    takes the security of the same class most already held in that account, then in the
+    portfolio, then by ticker.
     *problem* says why an explicit choice can't be used this time (unpriced, other class,
-    restricted there) or that automatic found nothing; accounts not phased out are left out.
-    priced_ids, if given, limits replacements to securities that can be bought this time.
-    auto_only: ignore the saved choices and show what the automatic choice would pick."""
+    not on the buying order there) or that automatic found nothing; accounts not phased out
+    are left out. priced_ids, if given, limits replacements to securities that can be bought
+    this time. auto_only: ignore the saved choices and show what the automatic choice would pick."""
     if levels is None:
         levels = _buy_levels(portfolio, accounts, securities)
-    if prefs is None:
-        prefs = {p.security_id: p for p in SecurityPreference.query.filter_by(portfolio_id=portfolio.id).all()}
     held_in: dict[tuple[int, int], float] = {}
     held_all: dict[int, float] = {}
     for acc in accounts:
@@ -256,17 +245,6 @@ def replacement_map(portfolio, security, accounts, securities, levels=None, pref
             held_all[h.security_id] = held_all.get(h.security_id, 0.0) + v
     klass = security.asset_class.name if security.asset_class else "asset class"
     group, orders = buying_orders(portfolio).get(security.asset_class_id, (None, {}))
-
-    def names_account(sec, acc_id):
-        pref = prefs.get(sec.id)
-        if not pref:
-            return False
-        cfg = pref.account_config or {}
-        if pref.restriction_type == "restricted_to_accounts":
-            return acc_id in cfg.get("allowed", [])
-        if pref.restriction_type == "prioritized_accounts":
-            return any(acc_id in cfg.get(f"priority_{n}", []) for n in (1, 2, 3))
-        return False
 
     out = {}
     for acc in accounts:
@@ -282,11 +260,10 @@ def replacement_map(portfolio, security, accounts, securities, levels=None, pref
                 problem = f"{new.ticker} has no price"
             elif new.is_hybrid:
                 problem = f"{new.ticker} covers several asset classes"
-            elif (acc.id, new.id) not in levels:
-                problem = (f"{new.ticker} is closed to new positions" if new.buy_status in (BUY_EXISTING, BUY_CLOSED)
-                           else f"{new.ticker} isn't allowed there (Securities → restrictions)")
             elif group is not None and new not in orders.get(account_type_key(acc), []):
                 problem = f"{new.ticker} isn't on {group.name}'s buying order for {account_type_key(acc)} accounts"
+            elif (acc.id, new.id) not in levels:
+                problem = f"{new.ticker} is closed to new positions"
             out[acc.id] = (new, problem)
         elif group is not None and (auto_only or security.phase_out_auto):
             new = next((s for s in orders.get(account_type_key(acc), [])
@@ -301,9 +278,7 @@ def replacement_map(portfolio, security, accounts, securities, levels=None, pref
             if not cands:
                 out[acc.id] = (None, f"no other {klass} security can be bought there")
                 continue
-            best = min(cands, key=lambda s: (levels[(acc.id, s.id)], 0 if names_account(s, acc.id) else 1,
-                                             -held_in.get((acc.id, s.id), 0.0), -held_all.get(s.id, 0.0),
-                                             s.ticker))
+            best = min(cands, key=lambda s: (-held_in.get((acc.id, s.id), 0.0), -held_all.get(s.id, 0.0), s.ticker))
             out[acc.id] = (best, None)
     return out
 
@@ -314,7 +289,6 @@ def _apply_migrations(portfolio, sec_in, securities, accounts, levels, notes) ->
     the old security is treated normally there and a note says why.
     Returns groups of security ids to treat as identical for the superficial-loss rule."""
     by_id = {s.id: s for s in sec_in}
-    prefs = {p.security_id: p for p in SecurityPreference.query.filter_by(portfolio_id=portfolio.id).all()}
     acc_name = {a.id: a.name for a in accounts}
     parent: dict[int, int] = {}
 
@@ -333,7 +307,7 @@ def _apply_migrations(portfolio, sec_in, securities, accounts, levels, notes) ->
             continue
         old = by_id[sec.id]
         paused: dict[str, list[str]] = {}          # reason → account names
-        for acc_id, (new, problem) in replacement_map(portfolio, sec, accounts, securities, levels, prefs,
+        for acc_id, (new, problem) in replacement_map(portfolio, sec, accounts, securities, levels,
                                                       priced_ids=set(by_id)).items():
             if problem:
                 paused.setdefault(problem, []).append(acc_name[acc_id])

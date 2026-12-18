@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}Buying order: {{ ac.name }} – Portfolio Rebalancer{% endblock %}
+
+{% block content %}
+<div class="page-head">
+    <div>
+        <h1>Buying order: {{ ac.name }}</h1>
+        <p>What each account type buys for {{ ac.name }}. The first choice is bought until it reaches a limit or can't be
+            bought, then the next. What isn't listed for an account type isn't bought there.</p>
+    </div>
+</div>
+
+{% if group %}
+<div class="card" style="border-left: 4px solid var(--warn);">
+    <p>{{ ac.name }} is in the group <a href="{{ url_for('edit_group', group_id=group.id) }}">{{ group.name }}</a>, so the
+        group's buying order is used. This one applies again only if the class leaves the group.</p>
+</div>
+{% endif %}
+
+<form method="POST">
+<div class="card flush">
+    <div class="card-head"><div><h2>What to buy in each account type</h2>
+        <p class="card-sub">Leave every list empty, or use <em>Remove buying order</em>, to let any {{ ac.name }} security be bought in any account.</p></div></div>
+    <div class="table-wrap">
+    <table>
+        <thead><tr><th>Account type</th><th>Order of preference</th></tr></thead>
+        <tbody>
+        {% for o in orders %}
+        <tr>
+            <td><strong>{{ o.type }}</strong><span class="sub">{{ o.accounts|join(', ') if o.accounts else 'no account of this type now' }}</span></td>
+            <td><div class="order-picks">
+                {% for chosen in o.chosen %}
+                <select name="order_{{ o.type }}" aria-label="{{ o.type }}: choice {{ loop.index }}">
+                    <option value="">{{ loop.index }}. –</option>
+                    {% for s in securities %}<option value="{{ s.id }}" {% if chosen == s.id|string %}selected{% endif %}>{{ s.ticker }}{% if s.is_hybrid %} (hybrid){% endif %}{% if s.buy_status == 'closed' %} (closed){% endif %}</option>{% endfor %}
+                </select>
+                {% endfor %}
+            </div></td>
+        </tr>
+        {% else %}
+        <tr><td colspan="2" class="muted">No accounts yet.</td></tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    </div>
+    <p class="help" style="padding: 0 1.5rem 1.1rem;">Save with a list for one type only and the other types buy no
+        {{ ac.name }}. A hybrid on a list is allowed there, but its place in the list doesn't hold back the others.</p>
+</div>
+
+<div class="btn-row">
+    <button type="submit" class="btn btn-primary">Save buying order</button>
+    {% if has_order %}<button type="submit" name="clear" value="1" class="btn btn-ghost"
+        onclick="return confirm('Remove the buying order? Any {{ ac.name }} security could then be bought in any account.');">Remove buying order</button>{% endif %}
+    <a href="{{ url_for('settings') }}#buying-order" class="btn btn-ghost">Cancel</a>
+</div>
+</form>
+{% endblock %}

@@ -63,15 +63,15 @@
                 <label for="replaced_by_id">Replace {{ security.ticker }} with</label>
                 <select name="replaced_by_id" id="replaced_by_id" data-migration-select>
                     <option value="">– no default (only the accounts set below) –</option>
-                    <option value="auto" {% if security.phase_out_auto %}selected{% endif %}>By account preferences (automatic)</option>
+                    <option value="auto" {% if security.phase_out_auto %}selected{% endif %}>By buying order (automatic)</option>
                     {% for s in replacement_options %}
                     <option value="{{ s.id }}" {% if s.id == security.replaced_by_id %}selected{% endif %}>{{ s.ticker }}{% if s.name %} – {{ s.name }}{% endif %}</option>
                     {% endfor %}
                 </select>
                 <small class="help"><strong>Automatic</strong> uses, in each account, the {{ security.asset_class.name if security.asset_class else '' }}
-                    security your account preferences favour there (Securities → Restricted / Prioritized) – e.g. one fund
-                    restricted to the RRSP, another prioritized for the non-registered account. Or pick one security for
-                    every account. Leave it empty and set no accounts below to keep {{ security.ticker }}.</small>
+                    security first on the buying order for that account's type (Settings → Buying order) – e.g. BIV in the
+                    RRSP, ZSDB in the non-registered account. Without a buying order, the one most already held there. Or pick one
+                    security for every account. Leave it empty and set no accounts below to keep {{ security.ticker }}.</small>
                 {% if accounts %}
                 <table class="per-account-table auto-preview" data-auto-preview>
                     <thead><tr><th>Automatic would use</th><th></th></tr></thead>
@@ -90,7 +90,7 @@
             <details class="per-account" {% if overrides %}open{% endif %}>
                 <summary>Exceptions for some accounts{% if overrides %} ({{ overrides|length }} set){% endif %}</summary>
                 <p class="help">Override the default in an account – a specific replacement, or keep {{ security.ticker }} there.
-                    A replacement must be allowed in that account under its restrictions.</p>
+                    A replacement must be on the buying order for that account's type, if its class has one.</p>
                 <table class="per-account-table">
                     <tbody>
                     {% for a in accounts %}

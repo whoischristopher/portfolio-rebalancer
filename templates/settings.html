@@ -159,6 +159,46 @@
     {% endfor %}
 </div>
 
+<div class="card" id="buying-order">
+    <div class="card-head">
+        <div>
+            <h2>Buying order</h2>
+            <p class="card-sub">What each account type buys for an asset class, first choice first. The next choice is used only
+                when the ones before it are at a limit or can't be bought, and what isn't listed for an account type isn't
+                bought there. A class without a buying order buys any of its securities, in any account. Classes in a group
+                use the group's buying order.</p>
+        </div>
+    </div>
+    {% if buying_order_notice %}
+    <div class="callout" style="margin: 0 1.5rem 1rem; padding: 0.9rem 1rem; border-left: 4px solid var(--warn); background: var(--warn-soft);">
+        <strong>Converted from the old Securities-page restrictions.</strong> Please check these buying orders:
+        <ul style="margin: 0.4rem 0 0.6rem 1.2rem;">{% for line in buying_order_notice %}<li>{{ line }}</li>{% endfor %}</ul>
+        <form method="POST" action="{{ url_for('dismiss_buying_order_notice') }}"><button type="submit" class="btn btn-ghost btn-sm">Dismiss</button></form>
+    </div>
+    {% endif %}
+    <div class="table-wrap">
+    <table>
+        <thead><tr><th>Asset class</th><th>Buys</th><th></th></tr></thead>
+        <tbody>
+        {% for c in class_orders %}
+        <tr>
+            <td><strong>{{ c.ac.name }}</strong></td>
+            <td>
+                {% if c.group %}Uses the buying order of the group <a href="{{ url_for('edit_group', group_id=c.group.id) }}">{{ c.group.name }}</a>
+                {% elif not c.orders %}<span class="muted">Any of its securities, in any account</span>
+                {% else %}{% for type, tickers in c.orders %}<div>{{ type }}: {% if tickers %}{{ tickers|join(', then ') }}{% else %}<span class="badge badge-warn">nothing</span>{% endif %}</div>{% endfor %}
+                {% endif %}
+            </td>
+            <td class="text-right">{% if not c.group %}<a href="{{ url_for('edit_class_order', class_id=c.ac.id) }}" class="btn btn-ghost btn-sm">{{ 'Edit' if c.orders else 'Set' }}</a>{% endif %}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="3" class="muted">No asset classes yet.</td></tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    </div>
+</div>
+
 <div class="card">
     <h2>Account Information</h2>
     <p>Email: {{ user.email }}</p>
