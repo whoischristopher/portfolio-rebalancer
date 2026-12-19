@@ -34,7 +34,7 @@ from models import User, Portfolio, Account, Holding, Security, BOOK_VALUE_STALE
 from models import (BUY_OPEN, BUY_STATUSES, AllocationGroup, AllocationGroupMember, ClassAccountPreference,
                     GroupAccountPreference, PlanOverride, Withdrawal)
 from models import SecurityAllocation
-from models import Target, AssetClass, ExchangeRate, RebalanceTransaction, PendingRedemption, TaxYear
+from models import Target, AssetClass, ExchangeRate, RebalanceTransaction, PendingRedemption, TaxYear, SettingChange
 import migrations
 from auth import auth_bp, init_oauth
 from services.fx import get_exchange_rates
@@ -48,6 +48,7 @@ from rebalancer import generate_plan
 from services.spending import summary as spending_summary
 from services import profile as tax_profile
 from services import tax as tax_rules
+from services import changelog
 from services.db_guard import check_database_present
 from services.money import fmt_money
 from services.entry import (
@@ -108,6 +109,38 @@ def current_portfolio():
     session['portfolio_id'] = p.id
     g.portfolio = p
     return p
+
+
+@app.before_request
+def _changelog_before():
+    """Snapshot the active portfolio's settings before any POST (see services/changelog.py)."""
+    if request.method != 'POST' or not current_user.is_authenticated:
+        return
+    try:
+        P = current_portfolio()
+        g.changelog = (P.id, changelog.snapshot(P))
+    except Exception:                       # never let the log get in the way of a request
+        log.exception('change log: snapshot before failed')
+        db.session.rollback()
+
+
+@app.after_request
+def _changelog_after(response):
+    """…and log what the POST changed, once it has committed."""
+    before = g.pop('changelog', None)
+    if before is None or response.status_code >= 400:
+        return response
+    try:
+        pid, snap = before
+        db.session.rollback()               # drop anything the view left uncommitted
+        db.session.expire_all()
+        P = db.session.get(Portfolio, pid)
+        if P is not None and changelog.record(P, snap, changelog.snapshot(P), source=g.get('changelog_source', 'form')):
+            db.session.commit()
+    except Exception:
+        log.exception('change log: recording failed')
+        db.session.rollback()
+    return response
 
 
 def _require(obj):
@@ -1961,7 +1994,31 @@ def settings():
                            fx_rows=(P.fx_tiers + [('', '')] * FX_TIER_ROWS)[:max(FX_TIER_ROWS, len(P.fx_tiers))],
                            spending=spending_summary(P), provinces=sorted(tax_rules.PROVINCE_NAMES.items(), key=lambda kv: kv[1]),
                            tax_year=tax_profile.tax_year(P, date.today().year), this_year=date.today().year,
-                           tax_supported=tax_rules.supported(P.province or tax_rules.DEFAULT_PROVINCE))
+                           tax_supported=tax_rules.supported(P.province or tax_rules.DEFAULT_PROVINCE),
+                           changes=SettingChange.query.filter_by(portfolio_id=P.id)
+                           .order_by(SettingChange.changed_at.desc(), SettingChange.id.desc()).limit(CHANGES_SHOWN).all())
+
+
+CHANGES_SHOWN = 100
+
+
+@app.route('/settings/changes/<int:change_id>/revert', methods=['POST'])
+@login_required
+def revert_setting_change(change_id):
+    """Put a logged setting back to its old value (the revert is logged too)."""
+    P = current_portfolio()
+    change = SettingChange.query.filter_by(id=change_id, portfolio_id=P.id).first()
+    err = changelog.revert(P, change) if change else "That change can't be found."
+    if err:
+        flash(err, 'error')
+    else:
+        g.changelog_source = 'revert'
+        db.session.commit()
+        msg = f'{change.setting} is back to {change.old_value}.'
+        if 'Target' in change.setting or 'target (%)' in change.setting:
+            msg += ' Check that targets still total 100%.'
+        flash(msg, 'success')
+    return redirect(url_for('settings', _anchor='changes'))
 
 
 def _num_field(f, key, label, lo, hi, integer=False):
