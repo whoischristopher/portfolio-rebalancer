@@ -323,6 +323,18 @@
     {% endif %}
 </div>
 
+<div class="card" id="advisor">
+    <h2>Strategy advisor (preview)</h2>
+    <p class="card-sub" style="margin-bottom: 1rem;">Still being built. Switched on, the sidebar shows <em>Strategy review</em>: Claude, in your own
+        Claude chat, proposes setting changes, and the app checks them and applies only those you accept. Switched off, its pages are hidden;
+        reviews already made and changes already applied are kept. The person and tax profile, <em>Tax this year</em> and Change history don't depend on it.</p>
+    <form method="POST" action="{{ url_for('update_advisor_flag') }}" class="btn-row">
+        <label style="display: flex; gap: 0.5rem; align-items: center;">
+            <input type="checkbox" name="advisor_enabled" {{ 'checked' if user.advisor_enabled }}> Enable strategy advisor</label>
+        <button type="submit" class="btn btn-secondary btn-sm">Save</button>
+    </form>
+</div>
+
 <div class="card" id="changes">
     <h2>Change history</h2>
     <p class="card-sub" style="margin-bottom: 1rem;">Every change to this portfolio's settings, targets, groups, buying orders, securities' settings and
