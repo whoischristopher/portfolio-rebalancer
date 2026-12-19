@@ -138,6 +138,8 @@ class Portfolio(db.Model):
     plan_overrides = db.relationship('PlanOverride', lazy=True, cascade='all, delete-orphan')
     tax_years = db.relationship('TaxYear', lazy=True, cascade='all, delete-orphan', order_by='TaxYear.year')
     setting_changes = db.relationship('SettingChange', lazy=True, cascade='all, delete-orphan')
+    advisor_reviews = db.relationship('AdvisorReview', lazy=True, cascade='all, delete-orphan',
+                                      order_by='AdvisorReview.id.desc()')
 
     def __repr__(self):
         return f'<Portfolio {self.id} {self.name}>'
@@ -773,3 +775,61 @@ class SettingChange(db.Model):
     note = db.Column(db.Text)                                # e.g. the advisor's reason
     revert = db.Column(db.Text)                              # JSON {model, id, field, value}; NULL = can't
     reverted_at = db.Column(db.DateTime)
+
+
+class AdvisorReview(db.Model):
+    """One strategy review (services/advisor.py): the snapshot exported for Claude, the answer
+    pasted back, and its proposals. Kept for the record once applied."""
+    __tablename__ = 'advisor_reviews'
+
+    id = db.Column(db.Integer, primary_key=True)
+    portfolio_id = db.Column(db.Integer, db.ForeignKey('portfolios.id'), nullable=False, index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    snapshot_id = db.Column(db.String(20), nullable=False)
+    snapshot = db.Column(db.Text, nullable=False)             # JSON, as exported
+    answer = db.Column(db.Text)                               # Claude's answer, as pasted
+    memo = db.Column(db.Text)
+    imported_at = db.Column(db.DateTime)
+    applied_at = db.Column(db.DateTime)
+
+    proposals = db.relationship('AdvisorProposal', back_populates='review', cascade='all, delete-orphan',
+                                order_by='AdvisorProposal.position')
+
+    @property
+    def status(self):
+        if self.applied_at:
+            return 'applied'
+        return 'imported' if self.imported_at else 'exported'
+
+
+class AdvisorProposal(db.Model):
+    """One proposed setting change. status: pending, accepted, rejected, invalid (failed the
+    checks; error says why) or applied."""
+    __tablename__ = 'advisor_proposals'
+
+    id = db.Column(db.Integer, primary_key=True)
+    review_id = db.Column(db.Integer, db.ForeignKey('advisor_reviews.id'), nullable=False, index=True)
+    position = db.Column(db.Integer, nullable=False, default=0)
+    raw = db.Column(db.Text)                                  # the proposal as Claude wrote it (JSON)
+    portfolio_id = db.Column(db.Integer)                      # the household portfolio it changes
+    setting = db.Column(db.String(40))
+    label = db.Column(db.String(200))
+    current = db.Column(db.String(400))
+    proposed = db.Column(db.String(400))
+    value = db.Column(db.Text)                                # JSON for services.advisor.apply
+    reason = db.Column(db.Text)
+    relies_on = db.Column(db.Text)                            # JSON list of snapshot figures
+    confidence = db.Column(db.String(10))
+    status = db.Column(db.String(10), nullable=False, default='pending')
+    error = db.Column(db.Text)
+
+    review = db.relationship('AdvisorReview', back_populates='proposals')
+
+    @property
+    def relies_on_list(self):
+        import json
+        try:
+            v = json.loads(self.relies_on or '[]')
+        except ValueError:
+            return []
+        return [str(x) for x in v] if isinstance(v, list) else []

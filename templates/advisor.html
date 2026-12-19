@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+
+{% block title %}Strategy review - Portfolio Rebalancer{% endblock %}
+
+{% block content %}
+<div class="page-head" style="margin-bottom: 1.5rem;">
+    <div>
+        <h1>Strategy review</h1>
+        <p>Ask Claude, in your own Claude chat, to review targets, ranges, buying orders and a few rules for
+            {% if household|length > 1 %}the household ({{ household|map(attribute='name')|join(' and ') }}){% else %}{{ household[0].name }}{% endif %}.
+            The app checks every proposal, shows what the plan would do with it, and changes nothing until you apply the ones you accept.
+            Trades still come only from the rebalance plan.</p>
+    </div>
+    <div class="page-actions">
+        <form method="POST" action="{{ url_for('new_strategy_review') }}">
+            <button type="submit" class="btn btn-primary">Start a review</button>
+        </form>
+    </div>
+</div>
+
+<div class="card">
+    <h2>How it works</h2>
+    <ol style="margin: 0 0 0 1.2rem; line-height: 1.7;">
+        <li><strong>Start a review.</strong> The app makes a snapshot of today's holdings, targets, buying orders, tax figures and spending,
+            with amounts rounded (to $1,000, or $100 below $10,000) and nothing that identifies you: no names, email, broker or account numbers.</li>
+        <li><strong>Copy the prompt</strong> into a new chat at claude.ai. It runs under your own Claude plan, so it costs nothing extra.</li>
+        <li><strong>Paste Claude's whole answer back.</strong> Each proposal is checked: known settings only, targets move at most
+            {{ '%g'|format(max_step) }} points and still total 100%, tickers must be in the class and already in the portfolio.</li>
+        <li><strong>Accept or reject each one</strong>, look at the what-if (trades, taxable sales and drift the plan would give), then apply.
+            Applied changes are logged in Settings → Change history as "advisor" and can be reverted one by one.</li>
+    </ol>
+    {% if household|length == 1 %}
+    <p class="small muted" style="margin-top: 0.75rem;">To include your spouse's portfolio, link it under Settings → Person and tax → Spouse's portfolio.</p>
+    {% endif %}
+</div>
+
+<div class="card">
+    <h2>Reviews</h2>
+    {% if reviews %}
+    <table>
+        <thead><tr><th>Started (UTC)</th><th>Snapshot</th><th>Status</th><th>Proposals</th><th></th></tr></thead>
+        <tbody>
+        {% for r in reviews %}
+        <tr>
+            <td><a href="{{ url_for('advisor_review', review_id=r.id) }}">{{ r.created_at.strftime('%Y-%m-%d %H:%M') }}</a></td>
+            <td class="small">{{ r.snapshot_id }}</td>
+            <td>{% if r.status == 'applied' %}<span class="badge badge-ok">applied</span>
+                {% elif r.status == 'imported' %}<span class="badge badge-accent">answer in</span>
+                {% else %}<span class="badge badge-warn">waiting for answer</span>{% endif %}</td>
+            <td class="small">{% if r.imported_at %}{{ r.proposals|length }}{% else %}—{% endif %}</td>
+            <td><form method="POST" action="{{ url_for('delete_strategy_review', review_id=r.id) }}">
+                <button type="submit" class="btn btn-ghost btn-sm">Delete</button></form></td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    {% else %}
+    <p class="small">No reviews yet.</p>
+    {% endif %}
+</div>
+{% endblock %}

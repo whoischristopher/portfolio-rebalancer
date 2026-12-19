@@ -35,6 +35,7 @@ from models import (BUY_OPEN, BUY_STATUSES, AllocationGroup, AllocationGroupMemb
                     GroupAccountPreference, PlanOverride, Withdrawal)
 from models import SecurityAllocation
 from models import Target, AssetClass, ExchangeRate, RebalanceTransaction, PendingRedemption, TaxYear, SettingChange
+from models import AdvisorReview, AdvisorProposal
 import migrations
 from auth import auth_bp, init_oauth
 from services.fx import get_exchange_rates
@@ -49,6 +50,7 @@ from services.spending import summary as spending_summary
 from services import profile as tax_profile
 from services import tax as tax_rules
 from services import changelog
+from services import advisor
 from services.db_guard import check_database_present
 from services.money import fmt_money
 from services.entry import (
@@ -2019,6 +2021,159 @@ def revert_setting_change(change_id):
             msg += ' Check that targets still total 100%.'
         flash(msg, 'success')
     return redirect(url_for('settings', _anchor='changes'))
+
+
+# --------------------------------------------------------------------------- #
+# Strategy review (services/advisor.py): export a snapshot and prompt, paste Claude's
+# answer back, accept or reject each proposal, see the what-if, apply.
+# --------------------------------------------------------------------------- #
+REVIEWS_SHOWN = 20
+
+
+def _review_or_404(review_id):
+    review = db.session.get(AdvisorReview, review_id)
+    if review is None or review.portfolio_id != current_portfolio().id:
+        abort(404)
+    return review
+
+
+@app.route('/advisor')
+@login_required
+def strategy_review():
+    P = current_portfolio()
+    household = advisor.household(P)
+    return render_template('advisor.html', reviews=P.advisor_reviews[:REVIEWS_SHOWN], household=household,
+                           max_step=advisor.MAX_TARGET_STEP)
+
+
+@app.route('/advisor/new', methods=['POST'])
+@login_required
+def new_strategy_review():
+    P = current_portfolio()
+    snap = advisor.snapshot(P, get_exchange_rates, lambda p: app_gains_in(p, date.today().year))
+    review = AdvisorReview(portfolio_id=P.id, snapshot_id=snap['snapshot_id'],
+                           snapshot=json.dumps(snap, default=str))
+    db.session.add(review)
+    db.session.commit()
+    return redirect(url_for('advisor_review', review_id=review.id))
+
+
+@app.route('/advisor/<int:review_id>')
+@login_required
+def advisor_review(review_id):
+    P = current_portfolio()
+    review = _review_or_404(review_id)
+    household = advisor.household(P)
+    snap = json.loads(review.snapshot)
+    whatif = None
+    if review.imported_at:
+        advisor.recheck(review, household)
+        db.session.commit()
+        rates = {p.id: get_exchange_rates(p) for p in household}     # may commit: before the what-if
+        whatif = advisor.what_if(review, household, lambda p: rates[p.id])
+        review = _review_or_404(review_id)
+    counts = defaultdict(int)
+    for r in review.proposals:
+        counts[r.status] += 1
+    return render_template('advisor_review.html', review=review, prompt=advisor.prompt(snap), whatif=whatif,
+                           counts=counts, names={p.id: p.name for p in household},
+                           settings_help=advisor.SETTINGS, max_step=advisor.MAX_TARGET_STEP)
+
+
+@app.route('/advisor/<int:review_id>/import', methods=['POST'])
+@login_required
+def import_strategy_review(review_id):
+    P = current_portfolio()
+    review = _review_or_404(review_id)
+    if review.applied_at:
+        flash('This review has been applied already. Start a new one.', 'warning')
+        return redirect(url_for('advisor_review', review_id=review.id))
+    err = advisor.load_answer(review, request.form.get('answer', ''), advisor.household(P))
+    if err:
+        db.session.rollback()
+        flash(err, 'error')
+    else:
+        db.session.commit()
+        n = len(review.proposals)
+        bad = sum(1 for r in review.proposals if r.status == 'invalid')
+        flash(f'Read {n} proposal{"s" if n != 1 else ""}' + (f', {bad} of them failed the checks' if bad else '')
+              + '.' if n else 'Read the answer: no proposals, only the memo.', 'success')
+    return redirect(url_for('advisor_review', review_id=review.id))
+
+
+@app.route('/advisor/<int:review_id>/proposals/<int:proposal_id>/<action>', methods=['POST'])
+@login_required
+def decide_proposal(review_id, proposal_id, action):
+    review = _review_or_404(review_id)
+    row = db.session.get(AdvisorProposal, proposal_id)
+    if row is None or row.review_id != review.id or action not in ('accept', 'reject', 'reset'):
+        abort(404)
+    if row.status in ('invalid', 'applied'):
+        flash("That proposal can't be changed now.", 'warning')
+    else:
+        row.status = {'accept': 'accepted', 'reject': 'rejected', 'reset': 'pending'}[action]
+        db.session.commit()
+    return redirect(url_for('advisor_review', review_id=review.id, _anchor='proposals'))
+
+
+@app.route('/advisor/<int:review_id>/apply', methods=['POST'])
+@login_required
+def apply_strategy_review(review_id):
+    """Apply the accepted proposals, each logged in Change history as 'advisor' with its reason."""
+    g.pop('changelog', None)                   # logged here, per proposal, not by the POST hook
+    P = current_portfolio()
+    review = _review_or_404(review_id)
+    household = advisor.household(P)
+    advisor.recheck(review, household)
+    rows = [r for r in review.proposals if r.status == 'accepted']
+    if not rows:
+        db.session.commit()
+        flash('Accept at least one proposal first (one may have stopped passing the checks).', 'warning')
+        return redirect(url_for('advisor_review', review_id=review.id))
+    by_id = {p.id: p for p in household}
+    day = review.created_at.strftime('%Y-%m-%d') if review.created_at else ''
+    try:
+        err = advisor.conflicts(rows)
+        if err:
+            raise ValueError(err)
+        for r in rows:
+            target = by_id.get(r.portfolio_id)
+            if target is None:
+                raise ValueError(f'{r.label}: that portfolio is no longer in the household.')
+            before = changelog.snapshot(target)
+            advisor.apply(target, r.setting, json.loads(r.value))
+            db.session.expire_all()
+            target = db.session.get(Portfolio, target.id)
+            changelog.record(target, before, changelog.snapshot(target), source='advisor',
+                             note=f'Strategy review {day}: {r.reason or r.label}'[:2000])
+            r.status = 'applied'
+        for pid in {r.portfolio_id for r in rows}:
+            err = advisor.targets_ok(db.session.get(Portfolio, pid))
+            if err:
+                raise ValueError(err)
+    except ValueError as exc:
+        db.session.rollback()
+        flash(f'Nothing was changed: {exc}', 'error')
+        return redirect(url_for('advisor_review', review_id=review_id))
+    review = _review_or_404(review_id)
+    review.applied_at = datetime.utcnow()
+    for r in review.proposals:
+        if r.status in ('pending', 'accepted'):
+            r.status = 'rejected'
+    db.session.commit()
+    flash(f'Applied {len(rows)} change{"s" if len(rows) != 1 else ""}. They are in Settings → Change history '
+          '(by "advisor"), where each can be reverted. Generate a new rebalance plan to use them.', 'success')
+    return redirect(url_for('advisor_review', review_id=review_id))
+
+
+@app.route('/advisor/<int:review_id>/delete', methods=['POST'])
+@login_required
+def delete_strategy_review(review_id):
+    review = _review_or_404(review_id)
+    db.session.delete(review)
+    db.session.commit()
+    flash('Review deleted. Changes it applied stay (see Change history).', 'success')
+    return redirect(url_for('strategy_review'))
 
 
 def _num_field(f, key, label, lo, hi, integer=False):

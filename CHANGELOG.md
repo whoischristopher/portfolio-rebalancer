@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Strategy review** (sidebar): export a snapshot of the household (amounts rounded, nothing identifying) with a
+  prompt to paste into your own Claude chat, paste the answer back, and accept or reject each proposed setting change.
+  Proposals are checked strictly (known settings only, targets within 5 points and totalling 100%, tickers in their
+  class), a what-if shows the plan with and without them, and applied changes go into Change history as made by the
+  advisor, with their reason. No AI service is called by the app. Second step of the strategy advisor.
+
 ## [1.2.0] - 2026-12-18
 
 Asset class groups and buying orders, spending tiers and retirement withdrawals, cash in two currencies with a

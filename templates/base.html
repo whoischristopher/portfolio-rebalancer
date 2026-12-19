@@ -23,6 +23,7 @@
   {%- elif name == 'targets' %}<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r="0.8"/>
   {%- elif name == 'rebalance' %}<path d="M4 8h13l-3-3M20 16H7l3 3"/>
   {%- elif name == 'settings' %}<circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/>
+  {%- elif name == 'advisor' %}<path d="M12 3.5l2.2 4.6 5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5L4.8 8.8l5-.7z"/>
   {%- elif name == 'portfolios' %}<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>
   {%- endif %}
 </svg>
@@ -63,6 +64,7 @@
             <a href="{{ url_for('securities') }}" class="{{ 'active' if ep in ('securities', 'add_security', 'edit_security') }}">{{ icon('securities') }}Securities</a>
             <a href="{{ url_for('targets') }}" class="{{ 'active' if ep == 'targets' }}">{{ icon('targets') }}Targets</a>
             <a href="{{ url_for('rebalance') }}" class="{{ 'active' if ep == 'rebalance' }}">{{ icon('rebalance') }}Rebalance</a>
+            <a href="{{ url_for('strategy_review') }}" class="{{ 'active' if ep in ('strategy_review', 'advisor_review') }}">{{ icon('advisor') }}Strategy review</a>
             <div class="nav-sep"></div>
             <a href="{{ url_for('portfolios') }}" class="{{ 'active' if ep == 'portfolios' }}">{{ icon('portfolios') }}Portfolios</a>
             <a href="{{ url_for('settings') }}" class="{{ 'active' if ep in ('settings', 'edit_group', 'edit_class_order') }}">{{ icon('settings') }}Settings</a>

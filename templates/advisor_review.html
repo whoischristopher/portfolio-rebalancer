@@ -1,0 +1,155 @@
+{% extends "base.html" %}
+
+{% block title %}Strategy review - Portfolio Rebalancer{% endblock %}
+
+{% macro money(v) -%}{% if v is none %}—{% else %}{{ v|money(none, 0) }}{% endif %}{%- endmacro %}
+{% macro pts(v) -%}{% if v is none %}—{% else %}{{ '%+.1f'|format(v) }}{% endif %}{%- endmacro %}
+
+{% block content %}
+<div class="page-head" style="margin-bottom: 1.5rem;">
+    <div>
+        <h1>Strategy review · {{ review.created_at.strftime('%Y-%m-%d') }}</h1>
+        <p>Snapshot {{ review.snapshot_id }}.
+            {% if review.status == 'applied' %}Applied {{ review.applied_at.strftime('%Y-%m-%d %H:%M') }} UTC.
+            {% elif review.status == 'imported' %}Answer in: accept or reject each proposal below.
+            {% else %}Waiting for Claude's answer.{% endif %}</p>
+    </div>
+    <div class="page-actions"><a href="{{ url_for('strategy_review') }}" class="btn btn-secondary">All reviews</a></div>
+</div>
+
+{% if not review.applied_at %}
+<details class="card" {% if not review.imported_at %}open{% endif %} id="prompt-card">
+    <summary><h2 style="display: inline;">1. Copy the prompt</h2></summary>
+    <p class="card-sub" style="margin: 0.75rem 0;">Paste it into a new chat at claude.ai (the strongest model you have, with extended thinking on if it's offered).
+        It holds rounded amounts and no names, email, broker or account numbers. Read it first if you like: it is exactly what Claude will see.</p>
+    <textarea id="prompt" readonly rows="12" style="width: 100%; font-family: ui-monospace, monospace; font-size: 0.82rem;">{{ prompt }}</textarea>
+    <div class="btn-row" style="margin-top: 0.5rem;">
+        <button type="button" class="btn btn-primary btn-sm" id="copy-prompt">Copy prompt</button>
+        <span class="small muted" id="copy-status">{{ '{:,}'.format(prompt|length) }} characters</span>
+    </div>
+</details>
+
+<details class="card" {% if not review.imported_at %}open{% endif %} id="answer-card">
+    <summary><h2 style="display: inline;">2. Paste Claude's answer{% if review.imported_at %} again{% endif %}</h2></summary>
+    <form method="POST" action="{{ url_for('import_strategy_review', review_id=review.id) }}" style="margin-top: 0.75rem;">
+        <p class="card-sub" style="margin-bottom: 0.5rem;">The whole answer: the memo and its JSON block.{% if review.imported_at %} This replaces the proposals below.{% endif %}</p>
+        <textarea name="answer" rows="10" style="width: 100%; font-family: ui-monospace, monospace; font-size: 0.82rem;" required></textarea>
+        <div class="btn-row" style="margin-top: 0.5rem;"><button type="submit" class="btn btn-primary">Read the answer</button></div>
+    </form>
+</details>
+{% endif %}
+
+{% if review.imported_at %}
+<div class="card">
+    <h2>Claude's memo</h2>
+    {% if review.memo %}
+    <div style="white-space: pre-wrap; line-height: 1.55;">{{ review.memo }}</div>
+    {% else %}<p class="small">No memo in the answer.</p>{% endif %}
+</div>
+
+<div class="card" id="proposals">
+    <h2>Proposals</h2>
+    <p class="card-sub" style="margin-bottom: 1rem;">Checked against today's settings each time this page opens. A change of more than
+        {{ '%g'|format(max_step) }} points to a target, a ticker outside its class, or an unknown setting is shown as failed and can't be accepted.</p>
+    {% if review.proposals %}
+    <table>
+        <thead><tr><th>Change</th><th>From</th><th>To</th><th>Why</th><th>Decision</th></tr></thead>
+        <tbody>
+        {% for r in review.proposals %}
+        <tr>
+            <td>{{ r.label or r.setting or '?' }}{% if names|length > 1 and r.portfolio_id in names %}<div class="small muted">{{ names[r.portfolio_id] }}</div>{% endif %}</td>
+            <td class="small">{{ r.current or '—' }}</td>
+            <td class="small"><strong>{{ r.proposed or '—' }}</strong></td>
+            <td class="small" style="max-width: 46ch;">
+                {{ r.reason or '' }}
+                {% if r.relies_on_list %}<div class="muted" style="margin-top: 0.25rem;">Relies on: {{ r.relies_on_list|join('; ') }}</div>{% endif %}
+                {% if r.confidence %}<div class="muted">Confidence: {{ r.confidence }}</div>{% endif %}
+                {% if r.error %}<div style="color: var(--danger); margin-top: 0.25rem;">Failed the checks: {{ r.error }}</div>{% endif %}
+            </td>
+            <td style="white-space: nowrap;">
+                {% if r.status == 'invalid' %}<span class="badge badge-danger">failed</span>
+                {% elif r.status == 'applied' %}<span class="badge badge-ok">applied</span>
+                {% elif review.applied_at %}<span class="badge">not applied</span>
+                {% else %}
+                <div class="btn-row">
+                    {% if r.status == 'accepted' %}<span class="badge badge-ok">accepted</span>
+                    {% elif r.status == 'rejected' %}<span class="badge">rejected</span>{% endif %}
+                    {% if r.status != 'accepted' %}<form method="POST" action="{{ url_for('decide_proposal', review_id=review.id, proposal_id=r.id, action='accept') }}"><button type="submit" class="btn btn-secondary btn-sm">Accept</button></form>{% endif %}
+                    {% if r.status != 'rejected' %}<form method="POST" action="{{ url_for('decide_proposal', review_id=review.id, proposal_id=r.id, action='reject') }}"><button type="submit" class="btn btn-ghost btn-sm">Reject</button></form>{% endif %}
+                </div>
+                {% endif %}
+            </td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    {% else %}
+    <p class="small">Claude proposed no changes.</p>
+    {% endif %}
+</div>
+
+{% if not review.applied_at and counts['accepted'] %}
+<div class="card" id="what-if">
+    <h2>What-if: the plan with the {{ counts['accepted'] }} accepted change{{ 's' if counts['accepted'] != 1 }}</h2>
+    <p class="card-sub" style="margin-bottom: 1rem;">The rebalance plan worked out under today's settings and with the accepted changes, side by side. Nothing is saved.
+        Drift is percentage points off target; a plan with more trades or taxable sales is the cost of the change.</p>
+    {% if whatif and whatif.error %}
+    <div class="alert alert-error">These changes can't be applied together: {{ whatif.error }}</div>
+    {% endif %}
+    {% for w in (whatif.portfolios if whatif else []) %}
+    {% if whatif.portfolios|length > 1 %}<h3 style="margin-top: 1rem;">{{ w.name }}</h3>{% endif %}
+    {% if w.now.error or (w.after and w.after.error) %}
+    <div class="alert alert-warning">{{ w.now.error or w.after.error }}</div>
+    {% endif %}
+    {% if not w.now.error and w.after and not w.after.error %}
+    <table>
+        <thead><tr><th></th><th class="text-right">Today's settings</th><th class="text-right">With the changes</th></tr></thead>
+        <tbody>
+            <tr><td>Trades</td><td class="text-right">{{ w.now.trades }}</td><td class="text-right">{{ w.after.trades }}</td></tr>
+            <tr><td>Sales in non-registered accounts</td><td class="text-right">{{ w.now.taxable_sells }}</td><td class="text-right">{{ w.after.taxable_sells }}</td></tr>
+            <tr><td>Capital gains realised</td><td class="text-right">{{ money(w.now.realized_gain) }}</td><td class="text-right">{{ money(w.after.realized_gain) }}</td></tr>
+            <tr><td>Capital losses realised</td><td class="text-right">{{ money(w.now.realized_loss) }}</td><td class="text-right">{{ money(w.after.realized_loss) }}</td></tr>
+            <tr><td>Largest drift left outside its band</td><td class="text-right">{{ '%.1f'|format(w.now.max_out_of_band) }} pts</td><td class="text-right">{{ '%.1f'|format(w.after.max_out_of_band) }} pts</td></tr>
+        </tbody>
+    </table>
+    <table style="margin-top: 1rem;">
+        <thead><tr><th>Class or group</th><th class="text-right">Target</th><th class="text-right">Drift today</th><th class="text-right">Drift after the plan</th></tr></thead>
+        <tbody>
+        {% for c in w.classes %}
+        <tr>
+            <td>{{ c.name }}</td>
+            <td class="text-right">{{ '%g'|format(c.target_now) if c.target_now is not none else '—' }}%{% if c.target_after != c.target_now %} → <strong>{{ '%g'|format(c.target_after) if c.target_after is not none else '—' }}%</strong>{% endif %}</td>
+            <td class="text-right">{{ pts(c.today_now) }}{% if c.today_after != c.today_now %} → {{ pts(c.today_after) }}{% endif %}</td>
+            <td class="text-right">{{ pts(c.plan_now) }} → {{ pts(c.plan_after) }}{% if c.out_after %} <span class="badge badge-warn">out of band</span>{% endif %}</td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    {% if w.after.notes %}<ul class="small muted" style="margin: 0.75rem 0 0 1.2rem;">{% for n in w.after.notes %}<li>{{ n }}</li>{% endfor %}</ul>{% endif %}
+    {% endif %}
+    {% endfor %}
+    {% if not (whatif and whatif.error) %}
+    <form method="POST" action="{{ url_for('apply_strategy_review', review_id=review.id) }}" style="margin-top: 1.25rem;">
+        <p class="small muted" style="margin-bottom: 0.5rem;">Applying changes settings only. Proposals left undecided are marked not applied.
+            Each change goes into Change history with its reason, and can be reverted there.</p>
+        <button type="submit" class="btn btn-primary">Apply {{ counts['accepted'] }} accepted change{{ 's' if counts['accepted'] != 1 }}</button>
+    </form>
+    {% endif %}
+</div>
+{% endif %}
+{% endif %}
+
+<script>
+document.getElementById('copy-prompt')?.addEventListener('click', async () => {
+    const box = document.getElementById('prompt');
+    const status = document.getElementById('copy-status');
+    try {
+        await navigator.clipboard.writeText(box.value);
+        status.textContent = 'Copied. Paste it into a new Claude chat.';
+    } catch (e) {
+        box.select();
+        status.textContent = 'Select all and copy (Ctrl/Cmd+C).';
+    }
+});
+</script>
+{% endblock %}

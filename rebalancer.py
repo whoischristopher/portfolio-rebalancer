@@ -836,3 +836,24 @@ def _override_warnings(portfolio, result, problem) -> list[str]:
 def generate_rebalance_transactions(portfolio, taxable_override: str | None = None) -> list:
     """Backwards-compatible entry point."""
     return generate_plan(portfolio, taxable_override)[0]
+
+
+def dry_run(portfolio, exchange_rates) -> dict:
+    """The plan the current (possibly unsaved) settings would give, without saving anything:
+    the strategy advisor's what-if. Same rules as generate_plan, minus the offers. Pass the
+    exchange rates in: fetching them may commit, which must not happen inside the caller's
+    savepoint. Raises ValueError like generate_plan when targets don't add up."""
+    mode = portfolio.taxable_sell_mode or "ask"
+    if mode not in TAXABLE_MODES:
+        mode = "ask"
+    problem, _ = build_problem(portfolio, exchange_rates, allow_taxable_sells=(mode == "allow"))
+    if not problem.targets:
+        raise ValueError("No targets defined.")
+    if problem.groups and abs(total_target(portfolio) - 100) > 0.01:
+        raise ValueError(f"Targets add up to {total_target(portfolio):g}% – they need to total 100%.")
+    problem, _ = _withdrawal_rules(portfolio, problem)
+    result = solve(problem)
+    out = _summarise(result, problem)
+    out["out_of_band_names"] = [problem.class_names[k] for k in result.out_of_band]
+    out["mode"] = mode
+    return out

@@ -16,6 +16,7 @@ superficial losses in check. Built for Canadian investors (CAD base currency, US
 - [Asset class groups](#asset-class-groups)
 - [Spending tiers](#spending-tiers)
 - [Person and tax](#person-and-tax)
+- [Strategy review](#strategy-review)
 - [How the rebalancer works](#how-the-rebalancer-works)
 - [Recording executed trades](#recording-executed-trades)
 - [Multiple portfolios](#multiple-portfolios)
@@ -40,6 +41,8 @@ superficial losses in check. Built for Canadian investors (CAD base currency, US
 - A person and tax profile per portfolio, with a *Tax this year* tile: marginal rate, gains realised and their tax,
   OAS clawback headroom (Ontario tax tables)
 - A change history of every setting, with one-click revert of single values
+- A strategy review: Claude, in your own Claude chat, proposes setting changes; the app checks each one, shows the
+  plan it would give, and applies only those you accept
 - Amounts shown as `$` in the portfolio's base currency and `US$` (or `C$`) for the other currency
 
 ## Getting started
@@ -286,10 +289,35 @@ Dashboard's *Tax this year* tile. Figures are estimates for your own homework, n
 ### Change history
 Settings → *Change history* lists every change to the portfolio's settings, targets, groups (target, ranges, buying
 orders), class buying orders, securities' settings (asset class, buying, limits, short-term, phase-out) and the person
-and tax profile: when, from what, to what, and who (you, a revert, or later the strategy advisor). Every form is
+and tax profile: when, from what, to what, and who (you, a revert, or the strategy review, with its reason). Every form is
 covered: the app compares a snapshot of the settings before and after each save (`services/changelog.py`). *Revert*
 puts a single value back and logs that too; lists such as a buying order, and settings that didn't exist before the
 change, are changed on their own page. Reverting one target can leave targets not totalling 100%, so check them.
+
+## Strategy review
+*Strategy review* in the sidebar asks Claude to review the household's strategy and propose setting changes. It runs
+in your own Claude chat (claude.ai), so it costs nothing beyond your Claude plan, and the app never calls an AI service
+itself. Claude only proposes; trades still come from the rebalance plan.
+1. **Start a review.** The app takes a snapshot of the active portfolio and, if linked under *Person and tax*, your
+   spouse's: holdings by account type, targets and group ranges, buying orders, securities and their flags, unrealised
+   gains in non-registered accounts, the *Tax this year* figures, spending tiers and a few plan settings. Amounts are
+   rounded to $1,000 ($100 below $10,000). It holds **no names, email, broker, account names or numbers**: accounts are
+   labelled like *RRSP 1*. The prompt shown is exactly what Claude will see.
+2. **Copy the prompt** into a new Claude chat (the strongest model you have, with extended thinking if offered).
+3. **Paste Claude's whole answer back.** It has a short memo and a JSON block of proposals, each with its reason, the
+   snapshot figures it relies on and a confidence. Each is checked against today's settings (and again every time the
+   page opens): only these settings can change – a class or group target, a class's range in its group, a buying order
+   (tickers already in that class or group), the loss-switch threshold, how non-registered sales are handled, and years
+   of spending kept short-term. A target may move at most 5 points per review. An answer for another snapshot is
+   refused. A proposal that fails is listed with the reason and can't be accepted.
+4. **Accept or reject each proposal.** The *what-if* works out the rebalance plan under today's settings and with the
+   accepted changes, side by side (trades, sales in non-registered accounts, gains and losses realised, drift), without
+   saving anything. Targets must still total 100%.
+5. **Apply.** Each change is logged in *Change history* as made by the advisor, with its reason, and can be reverted
+   there. Generate a new rebalance plan to use them. Reviews are kept, with the memo, until you delete them.
+
+Coming next: an *Explain* question for a plan, and a decision check before irreversible moves (illiquid redemptions,
+large taxable sales or withdrawals). Fund research and decumulation (RRSP meltdown) come later.
 
 ## How the rebalancer works
 The plan comes from an optimiser (mixed-integer program, solved with HiGHS via SciPy) that weighs all possible trades
