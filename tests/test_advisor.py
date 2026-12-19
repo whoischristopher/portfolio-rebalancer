@@ -12,7 +12,18 @@ pytest.importorskip("flask_sqlalchemy")
 pytest.importorskip("flask_login")
 pytest.importorskip("authlib")
 
-from test_groups_app import env, save  # noqa: E402,F401  (env is a fixture)
+from test_groups_app import env as _env, save  # noqa: E402,F401  (a fixture)
+
+
+@pytest.fixture()
+def env(_env):
+    """The groups test portfolio, with the strategy advisor switched on."""
+    app, db, c, ids = _env
+    from models import User
+    with app.app_context():
+        db.session.get(User, ids["user"]).advisor_enabled = True
+        db.session.commit()
+    return _env
 
 
 def _start(c):
@@ -217,3 +228,17 @@ def test_parse_variants():
     data, memo, err = parse('Memo.\n```json\n{"proposals": [{"setting": "x"}]}\n```')
     assert memo == "Memo." and data["proposals"][0]["setting"] == "x"
     assert re.search("no \"proposals\" list", parse('```json\n{"a": 1}\n```')[2])
+
+
+def test_advisor_is_behind_a_flag(_env):
+    app, db, c, ids = _env                           # flag off, as for every new login
+    assert c.get("/advisor").status_code == 404
+    assert c.post("/advisor/new").status_code == 404
+    assert "Strategy review" not in c.get("/dashboard").get_data(as_text=True)
+    assert "Enable strategy advisor" in c.get("/settings").get_data(as_text=True)
+    page = c.post("/settings/advisor", data={"advisor_enabled": "on"}, follow_redirects=True).get_data(as_text=True)
+    assert "switched on" in page
+    assert "Strategy review" in c.get("/dashboard").get_data(as_text=True)
+    assert c.get("/advisor").status_code == 200
+    c.post("/settings/advisor", data={})
+    assert c.get("/advisor").status_code == 404

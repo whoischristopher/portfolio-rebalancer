@@ -64,7 +64,9 @@
             <a href="{{ url_for('securities') }}" class="{{ 'active' if ep in ('securities', 'add_security', 'edit_security') }}">{{ icon('securities') }}Securities</a>
             <a href="{{ url_for('targets') }}" class="{{ 'active' if ep == 'targets' }}">{{ icon('targets') }}Targets</a>
             <a href="{{ url_for('rebalance') }}" class="{{ 'active' if ep == 'rebalance' }}">{{ icon('rebalance') }}Rebalance</a>
+            {% if current_user.advisor_enabled %}
             <a href="{{ url_for('strategy_review') }}" class="{{ 'active' if ep in ('strategy_review', 'advisor_review') }}">{{ icon('advisor') }}Strategy review</a>
+            {% endif %}
             <div class="nav-sep"></div>
             <a href="{{ url_for('portfolios') }}" class="{{ 'active' if ep == 'portfolios' }}">{{ icon('portfolios') }}Portfolios</a>
             <a href="{{ url_for('settings') }}" class="{{ 'active' if ep in ('settings', 'edit_group', 'edit_class_order') }}">{{ icon('settings') }}Settings</a>

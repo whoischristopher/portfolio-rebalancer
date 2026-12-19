@@ -40,6 +40,9 @@ class User(UserMixin, db.Model):
     # Column-A tickers at the last successful read, JSON {"tickers": [...], "priced": [...]} –
     # lets every page show which securities the sheet is missing without re-reading it.
     price_sheet_snapshot = db.Column(db.Text)
+    # Feature flag: the strategy advisor (Strategy review page and what comes after it) is
+    # shown only when this is on. Off by default while the advisor is being built.
+    advisor_enabled = db.Column(db.Boolean, default=False)
  
     # Relationships
     portfolios = db.relationship('Portfolio', back_populates='user', lazy=True, cascade='all, delete-orphan',

@@ -12,6 +12,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   Proposals are checked strictly (known settings only, targets within 5 points and totalling 100%, tickers in their
   class), a what-if shows the plan with and without them, and applied changes go into Change history as made by the
   advisor, with their reason. No AI service is called by the app. Second step of the strategy advisor.
+- **Strategy advisor feature flag** (Settings → *Strategy advisor (preview)*, per login, **off by default**): hides
+  the strategy review's pages and sidebar entry until switched on, so a release can ship while the advisor is
+  unfinished. The person and tax profile, *Tax this year* and Change history don't depend on it.
 
 ## [1.2.0] - 2026-12-18
 

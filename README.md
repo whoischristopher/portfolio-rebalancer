@@ -41,7 +41,7 @@ superficial losses in check. Built for Canadian investors (CAD base currency, US
 - A person and tax profile per portfolio, with a *Tax this year* tile: marginal rate, gains realised and their tax,
   OAS clawback headroom (Ontario tax tables)
 - A change history of every setting, with one-click revert of single values
-- A strategy review: Claude, in your own Claude chat, proposes setting changes; the app checks each one, shows the
+- A strategy review (preview, switched on in Settings): Claude, in your own Claude chat, proposes setting changes; the app checks each one, shows the
   plan it would give, and applies only those you accept
 - Amounts shown as `$` in the portfolio's base currency and `US$` (or `C$`) for the other currency
 
@@ -295,6 +295,10 @@ puts a single value back and logs that too; lists such as a buying order, and se
 change, are changed on their own page. Reverting one target can leave targets not totalling 100%, so check them.
 
 ## Strategy review
+**Preview, off by default.** Switch it on under Settings → *Strategy advisor (preview)* (per login); switched off, its
+pages and sidebar entry are hidden and nothing else changes. The flag lets releases ship from `develop` while the
+advisor is still being built.
+
 *Strategy review* in the sidebar asks Claude to review the household's strategy and propose setting changes. It runs
 in your own Claude chat (claude.ai), so it costs nothing beyond your Claude plan, and the app never calls an AI service
 itself. Claude only proposes; trades still come from the rebalance plan.

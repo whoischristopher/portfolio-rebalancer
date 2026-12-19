@@ -2028,6 +2028,27 @@ def revert_setting_change(change_id):
 # answer back, accept or reject each proposal, see the what-if, apply.
 # --------------------------------------------------------------------------- #
 REVIEWS_SHOWN = 20
+ADVISOR_ENDPOINTS = {'strategy_review', 'new_strategy_review', 'advisor_review', 'import_strategy_review',
+                     'decide_proposal', 'apply_strategy_review', 'delete_strategy_review'}
+
+
+@app.before_request
+def _advisor_flag():
+    """The strategy advisor is behind a feature flag (Settings → Strategy advisor): its pages
+    don't exist until it's switched on."""
+    if (request.endpoint or '') in ADVISOR_ENDPOINTS and current_user.is_authenticated \
+            and not current_user.advisor_enabled:
+        abort(404)
+
+
+@app.route('/settings/advisor', methods=['POST'])
+@login_required
+def update_advisor_flag():
+    current_user.advisor_enabled = request.form.get('advisor_enabled') == 'on'
+    db.session.commit()
+    flash('Strategy advisor ' + ('switched on: see Strategy review in the sidebar.' if current_user.advisor_enabled
+                                 else 'switched off. Reviews already made are kept.'), 'success')
+    return redirect(url_for('settings', _anchor='advisor'))
 
 
 def _review_or_404(review_id):
