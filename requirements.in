@@ -12,11 +12,11 @@ gunicorn>=27.0.1,<28             # request-smuggling fixes in 22.0 / 23.0
 
 # Auth
 flask-login>=0.6.3,<0.7
-Authlib>=1.9.9,<2
+Authlib>=1.9.11,<2
 
 # Database
 Flask-SQLAlchemy>=3.1.1,<4
-SQLAlchemy>=2.1.9,<2.2
+SQLAlchemy>=2.1.10,<2.2
 
 # HTTP (exchange rates, Bank of Canada)
 requests>=2.32.4,<3            # CVE-2024-35195 fixed in 2.32.0, CVE-2024-47081 in 2.32.4
@@ -26,6 +26,6 @@ scipy>=1.18,<2
 numpy>=2.5.5,<3
 
 # Google Sheets price feed
-google-api-python-client>=2.202.0,<3
-google-auth>=2.62.2,<3
+google-api-python-client>=2.204.1,<3
+google-auth>=2.63.7,<3
 google-auth-httplib2>=0.2,<1
