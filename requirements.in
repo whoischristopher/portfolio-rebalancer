@@ -12,7 +12,7 @@ gunicorn>=27.0.1,<28             # request-smuggling fixes in 22.0 / 23.0
 
 # Auth
 flask-login>=0.6.3,<0.7
-Authlib>=1.9.11,<2
+Authlib>=1.10.0,<2
 
 # Database
 Flask-SQLAlchemy>=3.1.1,<4
